@@ -2,9 +2,11 @@
 """omarchy-studio: one command for the Omarchy Studio kit (Phase 0.5 foundation).
 
 install / undo wrap this checkout's install.sh / uninstall.sh (manifest based, no sudo). status, detect,
-doctor and update only read: they change nothing about audio and write nothing, except update --apply,
-which runs pending migrations and records each in ~/.local/state/omarchy-studio/migrations/ (the kit's
-data directory, which uninstall.sh never removes).
+first-run, doctor and update only read: they change nothing about audio and write nothing, except update
+--apply, which runs pending migrations and records each in ~/.local/state/omarchy-studio/migrations/ (the
+kit's data directory, which uninstall.sh never removes). A fresh install records the bundled migrations
+there as applied, without running them. The only sudo is install --install-deps without --dry-run: one
+'sudo pacman -S --needed' for the missing required packages.
 
 Hardware detection reads /proc and /sys (plus lspci for GPU names when installed). It never plays audio,
 opens a stream, or talks to a device: no pw-*, pactl, adi2 or module status calls.
@@ -24,11 +26,22 @@ REPO = os.path.dirname(os.path.realpath(__file__))
 USAGE = f"""usage: {PROG} [--json] COMMAND [options]
 
 Commands:
-  install [--start|--no-start] [--force] [--link]
-                 run install.sh from this checkout (no sudo), then show the first-run hardware report
+  install [--start|--no-start] [--force] [--link] [--first-run [--no-audio]] [--install-deps [--dry-run]]
+                 run install.sh from this checkout (no sudo), then show the first-run hardware report.
+                 A fresh install records the bundled migrations as applied (update then shows none pending).
+                 --first-run: the full first-run report (hardware and baseline) after the install
+                 --install-deps: first install missing required Arch packages with ONE
+                   'sudo pacman -S --needed ...' (the only sudo this tool ever runs; not with --json)
+                 --dry-run: with --install-deps, only print that command; installs nothing, runs nothing
   undo           run uninstall.sh: remove exactly what install.sh placed (your data is kept)
   status         what is installed (manifest, commands, watch unit, modules) and the hardware
   detect         first-run hardware report: audio interfaces, CPU P-core / E-core topology, GPU
+  first-run [--no-audio]
+                 hardware report plus baseline recommendations (governor, kernel preemption, IRQ
+                 threads, realtime limits, USB power, power tuners, graph buffer size). Read only,
+                 plays nothing. It reads the graph clock with one passive 'pw-metadata -n settings 0';
+                 --no-audio: /proc, /sys and config files only, no PipeWire tool (safe under a hold).
+                 The measured baseline (omarchy-audio-audit --first-run) is named, never started.
   doctor [--audit]
                  audio-doctor (passive live diagnosis, plays nothing) then config-audit;
                  --audit: config-audit only (no live graph read)
@@ -42,14 +55,16 @@ Options:
   -h, --help     this text (also after a command)
 
 Exit: 0 ok, 1 a finding or a failed step, 2 bad usage (nothing was run).
-status, detect, doctor and update never change audio settings. install and undo never use sudo.
+status, detect, first-run, doctor and update never change audio settings. undo never uses sudo; install
+uses it only for the one pacman command of --install-deps without --dry-run.
 """
 
 COMMANDS = {
-    "install": {"--start", "--no-start", "--force", "--link"},
+    "install": {"--start", "--no-start", "--force", "--link", "--first-run", "--no-audio", "--install-deps", "--dry-run"},
     "undo": set(),
     "status": set(),
     "detect": set(),
+    "first-run": {"--no-audio"},
     "doctor": {"--audit"},
     "update": {"--apply"},
     "help": set(),
@@ -82,6 +97,13 @@ def parse_args(argv):
             raise Usage(f"unknown argument for {cmd}: {a}")
     if {"--start", "--no-start"} <= opts:
         raise Usage("install: --start and --no-start exclude each other")
+    if cmd == "install":
+        if "--dry-run" in opts and "--install-deps" not in opts:
+            raise Usage("install: --dry-run goes with --install-deps")
+        if "--no-audio" in opts and "--first-run" not in opts:
+            raise Usage("install: --no-audio goes with --first-run")
+        if js and "--install-deps" in opts and "--dry-run" not in opts:
+            raise Usage("install: --install-deps prompts for sudo; with --json use --dry-run")
     return cmd, opts, js, hp
 
 
@@ -379,6 +401,175 @@ def print_hardware(hw):
             print(f"  {n}")
 
 
+# ------------------------------------------------------------------ first-run baseline (read only)
+
+# The measured baseline (latency probes, buffer sweep) is omarchy-audio-audit's job. It opens a silence stream
+# and changes the graph's quantum while it sweeps, so first-run never starts it: it only names it.
+MEASURED_BASELINE = "omarchy-audio-audit --first-run"
+TUNERS = ("tlp", "auto-cpufreq", "powertop", "laptop-mode")
+
+
+def conf_clock(paths):
+    """default.clock.* values from PipeWire config files (later files win, as PipeWire reads them). Values inside
+    a '*.rules' or '*.overrides' block are skipped: those apply only where they match (pipewire.conf's own sets
+    default.clock.min-quantum for a VM)."""
+    import glob
+    out = {}
+    for pat in paths:
+        for f in sorted(glob.glob(pat)):
+            depth, skip_below = 0, None
+            for ln in (read(f, "") or "").splitlines():
+                ln = ln.split("#", 1)[0]
+                if skip_below is None and re.search(r"[\w.]+\.(?:rules|overrides)[\"']?\s*[=:]?\s*[\[{]", ln):
+                    skip_below = depth
+                if skip_below is None:
+                    for m in re.finditer(r"(default\.clock\.(?:rate|quantum|min-quantum|max-quantum))[\"']?\s*[=:]?\s*(\d+)", ln):
+                        out[m.group(1)] = int(m.group(2))
+                depth += ln.count("{") + ln.count("[") - ln.count("}") - ln.count("]")
+                if skip_below is not None and depth <= skip_below:
+                    skip_below = None
+    return out
+
+
+def pipewire_clock(no_audio, root="/", env=None):
+    """The graph clock. Live: one passive read of the settings metadata (pw-metadata -n settings 0, no key and no
+    value, so nothing is set). --no-audio: PipeWire config files only, no PipeWire tool at all."""
+    env = os.environ if env is None else env
+    home = env.get("HOME") or os.path.expanduser("~")
+    cfg = env.get("XDG_CONFIG_HOME") or os.path.join(home, ".config")
+    # The main file PipeWire loads (the first of user, /etc, /usr/share), then the drop-ins in that order.
+    main = next((f for f in (os.path.join(cfg, "pipewire", "pipewire.conf"), os.path.join(root, "etc", "pipewire", "pipewire.conf"),
+                             os.path.join(root, "usr", "share", "pipewire", "pipewire.conf")) if os.path.isfile(f)), None)
+    files = ([main] if main else []) + [os.path.join(root, "usr", "share", "pipewire", "pipewire.conf.d", "*.conf"),
+                                        os.path.join(root, "etc", "pipewire", "pipewire.conf.d", "*.conf"),
+                                        os.path.join(cfg, "pipewire", "pipewire.conf.d", "*.conf")]
+    out = {"source": "config files", "config": conf_clock(files)}
+    if no_audio:
+        return out
+    rc, txt = run(["pw-metadata", "-n", "settings", "0"], timeout=5)
+    live = {m.group(1): m.group(2) for m in re.finditer(r"key:'([^']+)' value:'([^']*)'", txt or "")} if rc == 0 else {}
+    keep = ("clock.rate", "clock.quantum", "clock.min-quantum", "clock.max-quantum", "clock.force-rate",
+            "clock.force-quantum")
+    out["live"] = {k: live[k] for k in keep if k in live} or None
+    out["source"] = "live settings metadata" if out["live"] else "config files (the live settings were not readable)"
+    return out
+
+
+def usb_power(card, root="/"):
+    """power/control of the USB device behind an ALSA card (sysfs read), or None."""
+    dev = os.path.realpath(os.path.join(root, "sys", "class", "sound", f"card{card['index']}", "device"))
+    for d in (dev, os.path.dirname(dev)):
+        v = read(os.path.join(d, "power", "control"))
+        if v:
+            return v
+    return None
+
+
+def baseline(hw, no_audio=False, root=None, env=None):
+    """Baseline recommendations from what is set now. Reads /proc, /sys and config files (plus the one passive
+    settings read unless no_audio); changes nothing. Each row: area, check, current, verdict, advice.
+    verdict: ok (keep), consider (worth a measured try), change (works against realtime audio)."""
+    root = root or sysroot()
+    recs = []
+
+    def add(area, check, current, verdict, advice):
+        recs.append({"area": area, "check": check, "current": current, "verdict": verdict, "advice": advice})
+
+    cpu = hw["cpu"]
+    gov = cpu.get("governor")
+    if gov:
+        add("CPU", "frequency governor", gov, "ok" if gov == "performance" else "consider",
+            "Clocks up at once." if gov == "performance" else
+            "Clocks ramp slowly under bursty audio load: use the performance profile for sessions.")
+    if cpu.get("hybrid") and cpu["groups"]:
+        add("CPU", "hybrid core layout", f"P-cores {cpu['groups'][0]['cpus']}, E-cores {cpu['groups'][1]['cpus']}", "ok",
+            "Pin audio and DAW threads to the P-cores (Phase 1 sets this up).")
+    if cpu.get("isolated"):
+        add("CPU", "isolated cpus", cpu["isolated"], "ok", "Keep the audio threads on these.")
+    cmdline = (read(os.path.join(root, "proc", "cmdline"), "") or "").split()
+    version = read(os.path.join(root, "proc", "version"), "") or ""
+    rt = read(os.path.join(root, "sys", "kernel", "realtime")) == "1" or "PREEMPT_RT" in version
+    pre = next((a.split("=", 1)[1] for a in cmdline if a.startswith("preempt=")), None)
+    if rt:
+        add("Kernel", "preemption", "PREEMPT_RT", "ok", "Fully preemptible realtime kernel.")
+    elif pre == "full":
+        add("Kernel", "preemption", "preempt=full", "ok", "Full preemption, the right mode for low latency on a stock kernel.")
+    elif "PREEMPT_DYNAMIC" in version:
+        add("Kernel", "preemption", f"dynamic ({'preempt=' + pre if pre else 'boot default'})", "consider",
+            "Add preempt=full to the kernel command line, then compare the latency probes before and after.")
+    elif version:
+        add("Kernel", "preemption", "not preemptible at runtime", "consider",
+            "A kernel with PREEMPT_DYNAMIC (boot with preempt=full) or PREEMPT_RT gives lower scheduling latency.")
+    if cmdline:
+        ti = "threadirqs" in cmdline
+        add("Kernel", "threaded interrupts", "threadirqs" if ti else "off", "ok" if ti else "consider",
+            "Interrupt threads can be prioritised for the audio interface." if ti else
+            "Boot with threadirqs so the audio interface's interrupt can get a realtime priority.")
+    lim = os.path.join(root, "etc", "security", "limits.d")
+    try:
+        rtconf = sorted(f for f in os.listdir(lim) if re.search(r"rtprio", read(os.path.join(lim, f), "") or ""))
+    except OSError:
+        rtconf = []
+    add("Limits", "realtime priority limits", ", ".join(rtconf) or "none in /etc/security/limits.d",
+        "ok" if rtconf else "consider",
+        "Realtime limits are configured: be in the group the file names." if rtconf else
+        "Without rtprio limits only rtkit can grant realtime: the realtime-privileges package sets them for the realtime group.")
+    for c in hw["audio"]:   # hw["audio"] is already gated on the modules' detect (REVIEW.md rule 2)
+        if c.get("bus") != "usb":
+            continue
+        pc = usb_power(c, root)
+        if pc:
+            add("USB", f"{c['name']}: USB power", f"power/control={pc}", "ok" if pc == "on" else "change",
+                "Never autosuspends." if pc == "on" else "Can autosuspend: pin power/control=on with a udev rule.")
+    wants = os.path.join(root, "etc", "systemd", "system", "multi-user.target.wants")
+    tuners = [t for t in TUNERS if os.path.lexists(os.path.join(wants, f"{t}.service"))]
+    add("Power", "power tuners", ", ".join(tuners) or "none enabled", "change" if tuners else "ok",
+        "These turn USB autosuspend on for everything, the interface included." if tuners else
+        "Good. Never run powertop --auto-tune on a studio box.")
+    if any(g.get("vendor") == "NVIDIA" and g.get("driver") == "nvidia" for g in hw["gpu"]):
+        add("GPU", "NVIDIA proprietary driver", "in use", "consider",
+            "GPU power-state changes are a known latency spike: the measured audit shows whether they hit you.")
+    clk = pipewire_clock(no_audio, root, env)
+    live = clk.get("live") or {}
+    def pick(key):   # a forced value wins over the graph's own, the live graph over the config files
+        forced = live.get(f"clock.force-{key}")
+        return forced if forced not in (None, "0") else (live.get(f"clock.{key}") or clk["config"].get(f"default.clock.{key}"))
+    q, rate = pick("quantum"), pick("rate")
+    cur = f"quantum {q or 'PipeWire default (1024)'}, rate {rate or 'PipeWire default (48000)'} ({clk['source']})"
+    try:
+        qn = int(q) if q else 1024
+    except ValueError:
+        qn = 1024
+    add("PipeWire", "graph buffer size", cur, "ok" if qn <= 256 else "consider",
+        "Low enough for tracking; measure before going lower." if qn <= 256 else
+        "256 frames at 48 kHz (5.3 ms) is a good studio starting point; measure it first (not changed here).")
+    return recs, clk
+
+
+def first_run_report(no_audio=False):
+    hw = detect_hardware()
+    recs, clk = baseline(hw, no_audio)
+    return {"command": "first-run", "version": VERSION, "no_audio": no_audio, "plays_audio": False,
+            "hardware": hw, "pipewire": clk, "recommendations": recs,
+            "next": [{"command": MEASURED_BASELINE,
+                      "why": "the measured baseline: latency probes and a buffer sweep. It opens a silence stream "
+                             "and changes the quantum while it runs, so first-run never starts it"}]}
+
+
+def print_first_run(rep):
+    print_hardware(rep["hardware"])
+    print("Baseline (read only" + (", --no-audio: files only, no PipeWire tool" if rep["no_audio"] else "") + "):")
+    for r in rep["recommendations"]:
+        print(f"  {r['verdict'].upper():8} {r['area']:8} {r['check']}: {r['current']}")
+        if r["verdict"] != "ok":
+            print(f"           {r['advice']}")
+    n = sum(r["verdict"] != "ok" for r in rep["recommendations"])
+    print(f"  {n} to look at, {len(rep['recommendations']) - n} ok. Nothing was changed and nothing was played.")
+    print("Next:")
+    for x in rep["next"]:
+        print(f"  {x['command']}: {x['why']}")
+
+
 # ------------------------------------------------------------------ installed state (read only)
 
 def sha256(path):
@@ -531,6 +722,89 @@ def apply_migrations(env=None, registry=None, log=print):
     return applied, None
 
 
+def fresh_install(env=None):
+    """A first install: no install manifest and no migrations dir yet. Decided before install.sh runs. A reinstall,
+    an upgrade or a reinstall after undo (undo keeps the data dir) is not fresh: its pending migrations stay pending."""
+    paths = env_paths(env)
+    return not os.path.lexists(paths["manifest"]) and not os.path.lexists(paths["migrations_dir"])
+
+
+def mark_migrations_applied(env=None, registry=None):
+    """A fresh install already has what every bundled migration would bring it to: record each as applied, without
+    running it, so update reports nothing pending. -> (marked ids, error or None). An empty registry writes nothing."""
+    registry = MIGRATIONS if registry is None else registry
+    mdir = env_paths(env)["migrations_dir"]
+    marked = []
+    for m in sorted(registry, key=lambda m: m["id"]):
+        try:
+            os.makedirs(mdir, exist_ok=True)
+            with open(os.path.join(mdir, m["id"]), "a"):
+                pass
+        except OSError as e:
+            return marked, f"could not record migration {m['id']} in {tilde(mdir)}: {e}"
+        marked.append(m["id"])
+    return marked, None
+
+
+# ------------------------------------------------------------------ dependencies (install --install-deps)
+
+# command -> Arch package. The same table as install.sh's check_deps req=(...) (a test keeps the two equal).
+REQUIRED_DEPS = [("python3", "python"), ("pw-cli", "pipewire"), ("pw-dump", "pipewire"), ("pw-top", "pipewire"),
+                 ("pw-metadata", "pipewire"), ("pw-link", "pipewire"), ("spa-json-dump", "pipewire"),
+                 ("pw-cat", "pipewire-audio"), ("pw-play", "pipewire-audio"), ("pw-record", "pipewire-audio"),
+                 ("wpctl", "wireplumber"), ("pactl", "libpulse"), ("lsusb", "usbutils"), ("cyclictest", "rt-tests")]
+
+
+def missing_packages(deps=REQUIRED_DEPS):
+    """-> (missing commands, their packages in table order, each once). Looks the commands up on PATH only."""
+    import shutil
+    cmds, pkgs = [], []
+    for cmd, pkg in deps:
+        if shutil.which(cmd) is None:
+            cmds.append(cmd)
+            if pkg not in pkgs:
+                pkgs.append(pkg)
+    return cmds, pkgs
+
+
+def pacman_command(pkgs):
+    return ["sudo", "pacman", "-S", "--needed", *pkgs] if pkgs else None
+
+
+def install_deps(dry_run, js):
+    """-> (exit code, report). The only path in this tool that may run sudo: one pacman call, and only without
+    --dry-run. Nothing missing: no command, no sudo."""
+    import shutil
+    cmds, pkgs = missing_packages()
+    argv = pacman_command(pkgs)
+    rep = {"missing_commands": cmds, "packages": pkgs, "command": " ".join(argv) if argv else None,
+           "dry_run": dry_run, "ran": False, "exit": None}
+    if not argv:
+        if not js:
+            print("Dependencies: nothing missing, no packages to install.")
+        return 0, rep
+    if not js:
+        print(f"Dependencies: missing {', '.join(cmds)}")
+    if dry_run:
+        if not js:
+            print(rep["command"])
+        return 0, rep
+    if shutil.which("pacman") is None:
+        rep["error"] = "pacman not found: install these packages with your distribution's tools"
+        if not js:
+            print(f"{PROG}: {rep['error']}: {' '.join(pkgs)}", file=sys.stderr)
+        return 1, rep
+    print(f"== {rep['command']}", flush=True)
+    try:
+        rc = sp.call(argv)
+    except OSError as e:
+        rc, rep["error"] = 1, str(e)
+    rep["ran"], rep["exit"] = True, rc
+    if rc:
+        print(f"{PROG}: pacman exit {rc}: the packages were not installed; nothing else was run", file=sys.stderr)
+    return (1 if rc else 0), rep
+
+
 def git_state(repo=REPO):
     def g(*args):
         rc, out = run(["git", "-C", repo, *args], timeout=10, env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"})
@@ -602,21 +876,57 @@ def run_script(name, args, js):
 
 
 def cmd_install(opts, js):
+    deps = None
+    if "--install-deps" in opts:
+        rc, deps = install_deps("--dry-run" in opts, js)
+        if "--dry-run" in opts or rc:
+            # A dry run installs nothing and runs nothing else; a failed pacman stops before install.sh.
+            if js:
+                emit(js, {"command": "install", "exit": rc, "deps": deps})
+            return rc
     args = [o for o in ("--start", "--no-start", "--force", "--link") if o in opts]
     if js and "--start" not in args and "--no-start" not in args:
         args.append("--no-start")   # never prompt when the output is for a machine
+    fresh = fresh_install()   # before install.sh writes its manifest
     if not js:
         print(f"== install.sh {' '.join(args)}".rstrip(), flush=True)
     rc, out = run_script("install.sh", args, js)
     if out and not js:
         print(out, file=sys.stderr)
-    hw = detect_hardware()
+    mig = {"fresh_install": fresh, "marked_applied": [], "error": None}
+    if rc == 0 and fresh:
+        mig["marked_applied"], mig["error"] = mark_migrations_applied()
+        if mig["error"]:
+            rc = 1
+            if not js:
+                print(f"{PROG}: {mig['error']}; {PROG} update will list them as pending", file=sys.stderr)
+        elif mig["marked_applied"] and not js:
+            print(f"Fresh install: {len(mig['marked_applied'])} bundled migration(s) recorded as applied.")
+    first = first_run_report("--no-audio" in opts) if "--first-run" in opts else None
+    hw = first["hardware"] if first else detect_hardware()
     if js:
-        emit(js, {"command": "install", "exit": rc, "output": out, "hardware": hw})
+        rep = {"command": "install", "exit": 1 if rc else 0, "output": out, "migrations": mig, "hardware": hw}
+        if deps is not None:
+            rep["deps"] = deps
+        if first:
+            rep["first_run"] = {k: first[k] for k in ("no_audio", "plays_audio", "pipewire", "recommendations", "next")}
+        emit(js, rep)
     else:
         print("\n== first-run hardware report (read only)")
-        print_hardware(hw)
+        if first:
+            print_first_run(first)
+        else:
+            print_hardware(hw)
     return 1 if rc else 0
+
+
+def cmd_first_run(opts, js):
+    rep = first_run_report("--no-audio" in opts)
+    if js:
+        emit(js, rep)
+    else:
+        print_first_run(rep)
+    return 0
 
 
 def cmd_undo(opts, js):
@@ -730,7 +1040,7 @@ def main(argv=None):
         else:
             print(USAGE, end="")
         return 0
-    return {"install": cmd_install, "undo": cmd_undo, "status": cmd_status, "detect": cmd_detect,
+    return {"install": cmd_install, "undo": cmd_undo, "status": cmd_status, "detect": cmd_detect, "first-run": cmd_first_run,
             "doctor": cmd_doctor, "update": cmd_update}[cmd](opts, js)
 
 
