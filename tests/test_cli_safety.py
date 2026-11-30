@@ -70,6 +70,9 @@ class CliHelpAndSafetyTests(unittest.TestCase):
             ("audit/footprint", "usage: footprint"),
             ("audit/pw-err-watch", "usage: pw-err-watch"),
             ("audit/plugin-inventory", "usage: plugin-inventory"),
+            ("audit/omarchy-studio-session", "usage: omarchy-studio-session"),
+            ("audit/omarchy-studio-rates", "usage: omarchy-studio-rates"),
+            ("audit/plugin-compat-db", "usage: plugin-compat-db"),
             ("omarchy-studio", "usage: omarchy-studio"),
         ]
         for script, expected in cases:
@@ -103,6 +106,15 @@ class CliHelpAndSafetyTests(unittest.TestCase):
             ("audit/plugin-inventory", ("--no-such-flag",)),
             ("audit/plugin-inventory", ("--lv2-dir",)),
             ("audit/plugin-inventory", ("--yabridgectl", "")),
+            ("audit/omarchy-studio-session", ("--no-such-flag",)),
+            ("audit/omarchy-studio-session", ("no-such-cmd",)),
+            ("audit/omarchy-studio-session", ("unpause",)),
+            ("audit/omarchy-studio-rates", ("--no-such-flag",)),
+            ("audit/omarchy-studio-rates", ("no-such-cmd",)),
+            ("audit/omarchy-studio-rates", ("render", "--dry-run")),
+            ("audit/plugin-compat-db", ("--no-such-flag",)),
+            ("audit/plugin-compat-db", ("no-such-cmd",)),
+            ("audit/plugin-compat-db", ("diff", "onlyone")),
             ("omarchy-studio", ("--no-such-flag",)),
             ("omarchy-studio", ("no-such-cmd",)),
             ("omarchy-studio", ("install", "--start", "--no-start")),
@@ -211,6 +223,74 @@ class CliHelpAndSafetyTests(unittest.TestCase):
                 self.assertTrue({"totals", "native", "yabridge", "warnings"} <= set(d.keys()), d.keys())
                 self.assertEqual(d["totals"], {"native": 0, "bridged": 0, "all": 0})
                 self.assertEqual(d["yabridge"]["status"], expect_yab_status)
+
+        self.assert_guard_unused()
+        self.assertFalse(os.path.exists(os.path.join(self.home, ".local", "state")))
+
+    def test_json_smoke_session_rates_and_compat_db(self):
+        # Strict RFC 8259 --json smoke checks for omarchy-studio-session,
+        # omarchy-studio-rates, and plugin-compat-db (offline, read-only, no guard stubs).
+        def _reject_constant(val):
+            raise ValueError(f"Non-RFC-8259 JSON constant: {val}")
+
+        # 1. audit/omarchy-studio-session status --json
+        r = self.run_cmd("audit/omarchy-studio-session", "status", "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stderr, "")
+        d = json.loads(r.stdout, parse_constant=_reject_constant)
+        self.assertEqual(d["schema"], "omarchy-studio.session.v1")
+        self.assertEqual(d["command"], "status")
+        self.assertIs(d["ok"], True)
+        self.assertEqual(d["state"], "off")
+        self.assertEqual(d["paused"], [])
+        self.assertEqual(d["whitelisted"], [])
+        self.assertEqual(d["candidates"], [])
+
+        # 2. audit/omarchy-studio-rates render --json (and apply --dry-run --json)
+        r = self.run_cmd("audit/omarchy-studio-rates", "render", "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stderr, "")
+        d = json.loads(r.stdout, parse_constant=_reject_constant)
+        self.assertEqual(d["schema"], "omarchy-studio.rates.v1")
+        self.assertEqual(d["command"], "render")
+        self.assertEqual(d["filename"], "10-studio-rates.conf")
+        self.assertEqual(d["default_rate"], 48000)
+        self.assertEqual(d["allowed_rates"], [44100, 48000, 88200, 96000, 176400, 192000])
+        self.assertIsNone(d["force_rate"])
+        self.assertIn("default.clock.allowed-rates", d["content"])
+
+        r = self.run_cmd("audit/omarchy-studio-rates", "apply", "--dry-run", "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stderr, "")
+        d = json.loads(r.stdout, parse_constant=_reject_constant)
+        self.assertEqual(d["schema"], "omarchy-studio.rates.v1")
+        self.assertEqual(d["command"], "apply")
+        self.assertIs(d["ok"], True)
+        self.assertIs(d["dry_run"], True)
+        self.assertIs(d["changed"], False)
+        self.assertIs(d["restarted_pipewire"], False)
+
+        # 3. audit/plugin-compat-db grade --json (and diff --json) with absent DB
+        r = self.run_cmd("audit/plugin-compat-db", "grade", "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stderr, "")
+        d = json.loads(r.stdout, parse_constant=_reject_constant)
+        self.assertEqual(d["schema"], "omarchy-studio.plugin-compat-db.v1")
+        self.assertEqual(d["command"], "grade")
+        self.assertIs(d["database_present"], False)
+        self.assertEqual(d["graded_plugins"], 0)
+        self.assertEqual(d["summary"], {"green": 0, "amber": 0, "red": 0, "untested": None})
+        self.assertEqual(d["plugins"], [])
+
+        r = self.run_cmd("audit/plugin-compat-db", "diff", "9.21", "9.22", "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stderr, "")
+        d = json.loads(r.stdout, parse_constant=_reject_constant)
+        self.assertEqual(d["schema"], "omarchy-studio.plugin-compat-db.v1")
+        self.assertEqual(d["command"], "diff")
+        self.assertIs(d["database_present"], False)
+        self.assertEqual(d["from_runtime"], "9.21")
+        self.assertEqual(d["to_runtime"], "9.22")
 
         self.assert_guard_unused()
         self.assertFalse(os.path.exists(os.path.join(self.home, ".local", "state")))
