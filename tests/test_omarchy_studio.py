@@ -748,6 +748,46 @@ class InstallFirstRunTests(Scratch):
         self.assertEqual([p["id"] for p in d["migrations"]["pending"]], ["202612010000-a"])
         self.in_process(["--json", "undo"], reg)
 
+    def test_first_install_that_exits_1_with_the_kit_placed_still_records_migrations(self):
+        # install.sh exits 1 with the manifest written when a required tool is missing. The next run is not
+        # fresh, so the bundled migrations are recorded now; the exit stays 1. No manifest: nothing recorded.
+        kit = os.path.join(self.tmp, "kit")
+        os.makedirs(kit)
+        shutil.copy(CLI, os.path.join(kit, "omarchy-studio"))
+        manifest = os.path.join(self.home, ".local", "share", "audio-doctor", "install-manifest")
+        mdir = os.path.join(self.home, ".local", "state", "omarchy-studio", "migrations")
+        script = os.path.join(kit, "install.sh")
+        reg = [{"id": "202612010000-a", "summary": "a", "run": lambda e: True}]
+        import contextlib
+        import io
+        from importlib.machinery import SourceFileLoader
+        from unittest import mock
+
+        def kit_main(argv):
+            loader = SourceFileLoader("omarchy_studio_kit", os.path.join(kit, "omarchy-studio"))
+            spec = importlib.util.spec_from_loader("omarchy_studio_kit", loader)
+            m = importlib.util.module_from_spec(spec)
+            loader.exec_module(m)
+            m.MIGRATIONS = reg
+            buf = io.StringIO()
+            with mock.patch.dict(os.environ, self.env, clear=True), contextlib.redirect_stdout(buf):
+                rc = m.main(argv)
+            return rc, json.loads(buf.getvalue())
+
+        write(script, "#!/bin/sh\necho 'required tools missing'\nexit 1\n")   # placed nothing
+        os.chmod(script, 0o755)
+        rc, d = kit_main(["--json", "install"])
+        self.assertEqual((rc, d["exit"], d["migrations"]), (1, 1, {"fresh_install": True, "marked_applied": [], "error": None}))
+        self.assertFalse(os.path.lexists(mdir))
+        write(script, f"#!/bin/sh\nmkdir -p '{os.path.dirname(manifest)}'\nprintf 'd\\t/x\\t\\n' >'{manifest}'\n"
+                      "echo 'Install INCOMPLETE: 1 failed'\nexit 1\n")   # placed the kit, a tool missing
+        rc, d = kit_main(["--json", "install"])
+        self.assertEqual((rc, d["exit"]), (1, 1))
+        self.assertEqual(d["migrations"], {"fresh_install": True, "marked_applied": ["202612010000-a"], "error": None})
+        self.assertEqual(os.listdir(mdir), ["202612010000-a"])
+        rc, d = kit_main(["--json", "install"])   # the retry is not fresh and marks nothing new
+        self.assertEqual(d["migrations"]["fresh_install"], False)
+
     def test_fresh_install_with_no_bundled_migrations_writes_no_state(self):
         rc, d = self.in_process(["--json", "install"], [])
         self.assertEqual((rc, d["migrations"]), (0, {"fresh_install": True, "marked_applied": [], "error": None}))

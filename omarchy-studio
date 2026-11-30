@@ -723,7 +723,8 @@ def apply_migrations(env=None, registry=None, log=print):
 
 
 def fresh_install(env=None):
-    """A first install: no install manifest and no migrations dir yet. Decided before install.sh runs. A reinstall,
+    """A first install: no install manifest and no migrations dir yet. Decided before install.sh runs; the bundled
+    migrations are recorded once its manifest exists, whatever install.sh's exit code. A reinstall,
     an upgrade or a reinstall after undo (undo keeps the data dir) is not fresh: its pending migrations stay pending."""
     paths = env_paths(env)
     return not os.path.lexists(paths["manifest"]) and not os.path.lexists(paths["migrations_dir"])
@@ -894,7 +895,10 @@ def cmd_install(opts, js):
     if out and not js:
         print(out, file=sys.stderr)
     mig = {"fresh_install": fresh, "marked_applied": [], "error": None}
-    if rc == 0 and fresh:
+    # Marked whenever this first run placed the kit (its manifest now exists), also when install.sh exits 1 with
+    # the kit in place (a required tool missing): the next run is not fresh, so this is the only chance. The exit
+    # code stays what install.sh said. No manifest: nothing marked, and the next run is still fresh.
+    if fresh and os.path.isfile(env_paths()["manifest"]):
         mig["marked_applied"], mig["error"] = mark_migrations_applied()
         if mig["error"]:
             rc = 1
