@@ -995,5 +995,274 @@ class InstallDepsTests(Scratch):
         self.assertEqual(self.calls(), ["install.sh --no-start"])
 
 
+DELEGATED = {"session": "omarchy-studio-session", "rates": "omarchy-studio-rates",
+             "plugins inventory": "plugin-inventory", "plugins compat": "plugin-compat-db"}
+
+
+class DelegateStubTests(Scratch):
+    """session, rates and plugins against stub kit tools: the exact argv, stdin and exit code handed through."""
+
+    def setUp(self):
+        super().setUp()
+        self.kit = os.path.join(self.tmp, "kit")
+        os.makedirs(os.path.join(self.kit, "audit"))
+        shutil.copy(CLI, os.path.join(self.kit, "omarchy-studio"))
+        self.exe = os.path.join(self.kit, "omarchy-studio")
+        self.log = os.path.join(self.tmp, "tools.log")
+        for tool in DELEGATED.values():
+            self.stub(os.path.join(self.kit, "audit", tool))
+        self.env["STUB_RC"] = "0"
+
+    def stub(self, path):
+        # Logs its name and every argument as a JSON list, copies stdin to stdout, exits with $STUB_RC.
+        write(path, '#!/usr/bin/env python3\nimport json, os, sys\n'
+                    f'with open({self.log!r}, "a") as f:\n'
+                    '    f.write(json.dumps([os.path.basename(sys.argv[0]), *sys.argv[1:]]) + "\\n")\n'
+                    'sys.stdout.write(sys.stdin.read())\n'
+                    'sys.exit(int(os.environ.get("STUB_RC", "0")))\n')
+        os.chmod(path, 0o755)
+
+    def calls(self):
+        if not os.path.exists(self.log):
+            return []
+        with open(self.log) as f:
+            return [json.loads(ln) for ln in f.read().splitlines()]
+
+    def run_cli(self, *args, stdin=""):
+        return sp.run([self.exe, *args], env=self.env, capture_output=True, text=True, input=stdin, timeout=60)
+
+    def test_each_subcommand_runs_its_tool_with_the_rest_of_the_line(self):
+        cases = [
+            (["session", "status"], ["omarchy-studio-session", "status"]),
+            (["session", "unpause", "x.service", "--dry-run"], ["omarchy-studio-session", "unpause", "x.service", "--dry-run"]),
+            (["session", "whitelist", "add", "y"], ["omarchy-studio-session", "whitelist", "add", "y"]),
+            (["rates", "apply", "--dry-run"], ["omarchy-studio-rates", "apply", "--dry-run"]),
+            (["rates", "render"], ["omarchy-studio-rates", "render"]),
+            (["plugins"], ["plugin-inventory"]),
+            (["plugins", "--no-yabridge", "--lv2-dir", "/x"], ["plugin-inventory", "--no-yabridge", "--lv2-dir", "/x"]),
+            (["plugins", "inventory", "--vst3-dir", "d"], ["plugin-inventory", "--vst3-dir", "d"]),
+            (["plugins", "compat", "--db", "p.db", "grade", "--runtime", "9"],
+             ["plugin-compat-db", "--db", "p.db", "grade", "--runtime", "9"]),
+            # values that look like omarchy-studio's own words or flags reach the tool untouched
+            (["plugins", "compat", "record", "--note", "--json", "--plugin", "help"],
+             ["plugin-compat-db", "record", "--note", "--json", "--plugin", "help"]),
+            (["session", "whitelist", "add", "status"], ["omarchy-studio-session", "whitelist", "add", "status"]),
+            (["rates", "--bogus"], ["omarchy-studio-rates", "--bogus"]),
+        ]
+        for args, want in cases:
+            open(self.log, "w").close()
+            r = self.run_cli(*args)
+            self.assertEqual(r.returncode, 0, (args, r.stderr))
+            self.assertEqual(self.calls(), [want], args)
+        self.assertEqual(tree(self.home), [])
+        self.assertEqual(self.guard_calls(), [])
+
+    def test_json_and_help_before_or_after_the_subcommand_reach_the_tool(self):
+        cases = [
+            (["--json", "session", "status"], ["omarchy-studio-session", "--json", "status"]),
+            (["session", "status", "--json"], ["omarchy-studio-session", "status", "--json"]),
+            (["session", "--json", "status"], ["omarchy-studio-session", "--json", "status"]),
+            (["--json", "rates", "render"], ["omarchy-studio-rates", "--json", "render"]),
+            (["rates", "render", "--json"], ["omarchy-studio-rates", "render", "--json"]),
+            (["--json", "plugins"], ["plugin-inventory", "--json"]),
+            (["plugins", "--json"], ["plugin-inventory", "--json"]),
+            (["--json", "plugins", "inventory"], ["plugin-inventory", "--json"]),
+            (["plugins", "inventory", "--json"], ["plugin-inventory", "--json"]),
+            (["--json", "plugins", "compat", "grade"], ["plugin-compat-db", "--json", "grade"]),
+            (["plugins", "compat", "grade", "--json"], ["plugin-compat-db", "grade", "--json"]),
+            (["--help", "session"], ["omarchy-studio-session", "--help"]),
+            (["session", "--help"], ["omarchy-studio-session", "--help"]),
+            (["session", "-h"], ["omarchy-studio-session", "-h"]),
+            (["-h", "rates"], ["omarchy-studio-rates", "--help"]),
+            (["rates", "apply", "--help"], ["omarchy-studio-rates", "apply", "--help"]),
+            (["plugins", "inventory", "--help"], ["plugin-inventory", "--help"]),
+            (["--help", "plugins", "compat"], ["plugin-compat-db", "--help"]),
+            (["plugins", "compat", "-h"], ["plugin-compat-db", "-h"]),
+            (["--json", "--help", "session"], ["omarchy-studio-session", "--json", "--help"]),
+        ]
+        for args, want in cases:
+            open(self.log, "w").close()
+            r = self.run_cli(*args)
+            self.assertEqual(r.returncode, 0, (args, r.stderr))
+            self.assertEqual(self.calls(), [want], args)
+        self.assertEqual(self.guard_calls(), [])
+
+    def test_exit_code_stdout_and_stdin_are_the_tools(self):
+        for rc in ("0", "1", "2", "3"):
+            self.env["STUB_RC"] = rc
+            for args in (["session", "status"], ["rates", "render"], ["plugins"], ["plugins", "compat", "grade"]):
+                r = self.run_cli(*args, stdin=f"in-{rc}\n")
+                self.assertEqual(r.returncode, int(rc), args)
+                self.assertEqual(r.stdout, f"in-{rc}\n", args)   # stdin reached the tool, its stdout is ours as is
+        # a tool killed by a signal exits 128 + signal, the shell convention
+        write(os.path.join(self.kit, "audit", "omarchy-studio-rates"), "#!/bin/sh\nkill -TERM $$\n")
+        self.assertEqual(self.run_cli("rates", "status").returncode, 128 + 15)
+
+    def test_unknown_plugins_subcommand_exits_2_and_runs_nothing(self):
+        for args in (["plugins", "bogus"], ["plugins", "list"], ["--json", "plugins", "scan"], ["plugins", "Inventory"]):
+            r = self.run_cli(*args)
+            self.assertEqual(r.returncode, 2, args)
+            self.assertEqual(r.stdout, "", args)
+            self.assertIn("unknown plugins subcommand", r.stderr, args)
+            self.assertIn("usage:", r.stderr, args)
+            self.assertNotIn("Traceback", r.stderr, args)
+        # flags before the subcommand that omarchy-studio does not know, and a delegate word after another
+        # command, are omarchy-studio's own usage errors
+        for args in (["--dry-run", "session", "on"], ["--db", "x", "plugins", "compat"], ["status", "session"],
+                     ["detect", "plugins"], ["doctor", "rates"]):
+            r = self.run_cli(*args)
+            self.assertEqual(r.returncode, 2, args)
+            self.assertEqual(r.stdout, "", args)
+            self.assertIn("usage: omarchy-studio", r.stderr, args)
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(tree(self.home), [])
+
+    def test_plugins_help_describes_both_tools(self):
+        for args in (["plugins", "--help"], ["plugins", "-h"], ["--help", "plugins"], ["plugins", "--no-yabridge", "--help"]):
+            r = self.run_cli(*args)
+            self.assertEqual(r.returncode, 0, args)
+            for w in ("inventory", "compat", "plugin-inventory", "plugin-compat-db", "default"):
+                self.assertIn(w, r.stdout, args)
+        for args in (["--json", "plugins", "--help"], ["plugins", "--help", "--json"]):
+            r = self.run_cli(*args)
+            self.assertEqual(r.returncode, 0, args)
+            d = json.loads(r.stdout)
+            self.assertEqual((d["command"], d["subcommands"], d["default"]), ("plugins", ["compat", "inventory"], "inventory"))
+        self.assertEqual(self.calls(), [])
+
+    def test_installed_tool_on_path_is_the_fallback(self):
+        shutil.rmtree(os.path.join(self.kit, "audit"))
+        bindir = os.path.join(self.tmp, "bin")
+        for tool in DELEGATED.values():
+            self.stub(os.path.join(bindir, tool))
+        self.env["PATH"] = f"{bindir}:{self.env['PATH']}"
+        for args, tool in ((["session", "status"], "omarchy-studio-session"), (["rates", "render"], "omarchy-studio-rates"),
+                           (["plugins"], "plugin-inventory"), (["plugins", "compat", "grade"], "plugin-compat-db")):
+            open(self.log, "w").close()
+            r = self.run_cli(*args)
+            self.assertEqual(r.returncode, 0, (args, r.stderr))
+            self.assertEqual(self.calls()[0][0], tool)
+        # the checkout's own copy wins over the one on PATH
+        os.makedirs(os.path.join(self.kit, "audit"))
+        write(os.path.join(self.kit, "audit", "omarchy-studio-rates"), "#!/bin/sh\necho checkout\n")
+        os.chmod(os.path.join(self.kit, "audit", "omarchy-studio-rates"), 0o755)
+        open(self.log, "w").close()
+        r = self.run_cli("rates", "render")
+        self.assertEqual((r.returncode, r.stdout, self.calls()), (0, "checkout\n", []))
+
+    def test_missing_tool_exits_1_and_says_which(self):
+        shutil.rmtree(os.path.join(self.kit, "audit"))
+        self.env["PATH"] = self.guard + ":/usr/bin:/bin"   # none of the kit tools on PATH
+        for args, tool, command in ((["session", "status"], "omarchy-studio-session", "session"),
+                                    (["rates", "render"], "omarchy-studio-rates", "rates"),
+                                    (["plugins"], "plugin-inventory", "plugins inventory"),
+                                    (["plugins", "compat", "grade"], "plugin-compat-db", "plugins compat")):
+            r = self.run_cli(*args)
+            self.assertEqual(r.returncode, 1, args)
+            self.assertEqual(r.stdout, "", args)
+            self.assertIn(f"{tool} not found", r.stderr, args)
+            self.assertNotIn("Traceback", r.stderr, args)
+            r = self.run_cli("--json", *args)
+            self.assertEqual(r.returncode, 1, args)
+            d = json.loads(r.stdout)
+            self.assertEqual((d["command"], d["tool"], d["exit"]), (command, tool, 1))
+            self.assertIn("not found", d["error"])
+        self.assertEqual(tree(self.home), [])
+
+    def test_parse_args_hands_the_tail_over_untouched(self):
+        m = load_cli()
+        self.assertEqual(m.parse_args(["session", "status", "--json"]), ("session", ["status", "--json"], False, False))
+        self.assertEqual(m.parse_args(["--json", "rates", "apply", "--dry-run"]), ("rates", ["apply", "--dry-run"], True, False))
+        self.assertEqual(m.parse_args(["-h", "plugins"]), ("plugins", [], False, True))
+        self.assertEqual(m.parse_args(["plugins", "compat", "--help"]), ("plugins", ["compat", "--help"], False, False))
+        with self.assertRaises(m.Usage):
+            m.parse_args(["--bogus", "session"])
+
+
+class DelegateRealToolTests(Scratch):
+    """The real kit tools from this checkout, in their modes that touch nothing live: help, usage errors,
+    rates render and apply --dry-run, session status with an empty park list, inventory over empty dirs,
+    compat on a scratch database. A logging systemctl stub proves session never reached the user manager."""
+
+    def setUp(self):
+        super().setUp()
+        p = os.path.join(self.guard, "systemctl")
+        write(p, f'#!/bin/sh\necho "systemctl $*" >>"{self.called}"\nexit 1\n')
+        os.chmod(p, 0o755)
+        empty = os.path.join(self.tmp, "noplugins")
+        os.makedirs(empty)
+        for fmt in ("LV2", "CLAP", "VST3", "VST2"):
+            self.env[f"PLUGIN_INVENTORY_{fmt}_DIRS"] = empty
+        self.env["PLUGIN_INVENTORY_YABRIDGECTL"] = "none"
+
+    def test_help_exits_0_with_each_tools_usage(self):
+        cases = [(["session", "--help"], "usage: omarchy-studio-session"), (["--help", "session"], "usage: omarchy-studio-session"),
+                 (["rates", "--help"], "usage: omarchy-studio-rates"), (["-h", "rates"], "usage: omarchy-studio-rates"),
+                 (["plugins", "inventory", "--help"], "usage: plugin-inventory"),
+                 (["plugins", "compat", "--help"], "usage: plugin-compat-db"),
+                 (["--help", "plugins", "compat"], "usage: plugin-compat-db"),
+                 (["plugins", "--help"], "plugins [inventory|compat]")]
+        for args, want in cases:
+            r = self.cli(*args)
+            self.assertEqual(r.returncode, 0, (args, r.stderr))
+            self.assertIn(want, r.stdout, args)
+        r = self.cli("--help")
+        for w in ("session", "rates", "plugins [inventory|compat]"):
+            self.assertIn(w, r.stdout)
+        d = json.loads(self.cli("--json", "--help").stdout)
+        self.assertTrue({"session", "rates", "plugins"} <= set(d["commands"]))
+        self.assertEqual(tree(self.home), [])
+        self.assertEqual(self.guard_calls(), [])
+
+    def test_unknown_flags_and_subcommands_exit_2_without_side_effects(self):
+        cases = [["session", "--bogus"], ["session", "bogus"], ["--json", "session", "bogus"], ["session", "status", "--bogus"],
+                 ["session", "on", "--force"], ["session"], ["rates", "--bogus"], ["rates", "bogus"], ["rates"],
+                 ["--json", "rates", "apply", "--bogus"], ["rates", "render", "extra"],
+                 ["plugins", "bogus"], ["plugins", "--bogus"], ["plugins", "inventory", "--bogus"],
+                 ["--json", "plugins", "inventory", "--bogus"], ["plugins", "compat"], ["plugins", "compat", "bogus"],
+                 ["plugins", "compat", "--bogus"], ["plugins", "compat", "grade", "--bogus"], ["--json", "plugins", "compat", "nope"]]
+        for args in cases:
+            r = self.cli(*args)
+            self.assertEqual(r.returncode, 2, (args, r.stdout, r.stderr))
+            self.assertEqual(r.stdout, "", args)
+            self.assertNotIn("Traceback", r.stderr, args)
+            self.assertTrue(r.stderr.strip(), args)
+            self.assertEqual(tree(self.home), [], args)   # no state, config, backup or database written
+        self.assertEqual(self.guard_calls(), [])           # no systemctl, no pw-metadata, nothing audio
+
+    def test_json_before_and_after_the_subcommand(self):
+        db = os.path.join(self.tmp, "compat.db")
+        cases = [(["session", "status"], "omarchy-studio.session.v1"),
+                 (["rates", "render"], "omarchy-studio.rates.v1"),
+                 (["rates", "apply", "--dry-run"], "omarchy-studio.rates.v1"),
+                 (["plugins"], "omarchy-studio.plugin-inventory.v1"),
+                 (["plugins", "inventory"], "omarchy-studio.plugin-inventory.v1"),
+                 (["plugins", "compat", "--db", db, "grade"], "omarchy-studio.plugin-compat-db.v1")]
+        for args, schema in cases:
+            for full in (["--json", *args], [*args, "--json"]):
+                r = self.cli(*full)
+                self.assertEqual(r.returncode, 0, (full, r.stderr))
+                d = json.loads(r.stdout)
+                self.assertEqual(d["schema"], schema, full)
+        self.assertFalse(os.path.exists(db))   # grade reads only
+        self.assertEqual(tree(self.home), [])   # dry runs and reads wrote nothing
+        self.assertEqual(self.guard_calls(), [])
+
+    def test_inventory_pipes_into_compat(self):
+        db = os.path.join(self.tmp, "compat.db")
+        inv = sp.run([CLI, "plugins", "--json"], env=self.env, capture_output=True, text=True, stdin=sp.DEVNULL, timeout=60)
+        self.assertEqual(inv.returncode, 0, inv.stderr)
+        self.assertEqual(json.loads(inv.stdout)["totals"]["all"], 0)
+        r = sp.run([CLI, "--json", "plugins", "compat", "--db", db, "import-inventory"], env=self.env, capture_output=True,
+                   text=True, input=inv.stdout, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)["command"], "import-inventory")
+        g = json.loads(self.cli("plugins", "compat", "--db", db, "grade", "--json").stdout)
+        self.assertTrue(g["database_present"])
+        self.assertIsNotNone(g["inventory"])
+        self.assertEqual(tree(self.home), [])
+        self.assertEqual(self.guard_calls(), [])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
