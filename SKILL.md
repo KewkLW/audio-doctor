@@ -20,19 +20,25 @@ audio-doctor -h | --help     # usage without running a check
 
 ## omarchy-studio: single front end
 
-`omarchy-studio` (symlinked into `~/.local/bin/omarchy-studio` by `install.sh`) wraps install, undo, status, hardware detection, doctor, and update. Pass `--json` in any position for JSON on stdout.
+`omarchy-studio` (symlinked into `~/.local/bin/omarchy-studio` by `install.sh`) wraps install, undo, status, hardware detection, first-run baseline, doctor, and update. Pass `--json` in any position for JSON on stdout.
 
 ```
-omarchy-studio install [--start|--no-start] [--force] [--link]   # run install.sh (no sudo) + first-run hardware report
+omarchy-studio install [--start|--no-start] [--force] [--link] [--first-run [--no-audio]] [--install-deps [--dry-run]]
+                                                                 # install.sh (no sudo by default) + hardware report
+omarchy-studio install --first-run [--no-audio] [--json]         # install + full hardware and baseline report
+omarchy-studio install --install-deps --dry-run [--json]         # print missing required pacman command; runs nothing, no sudo
 omarchy-studio undo                                              # run uninstall.sh (keeps ~/.local/state/omarchy-studio/)
 omarchy-studio status [--json]                                   # installed manifest, commands, watch unit, modules, hardware
 omarchy-studio detect [--json]                                   # read-only hardware report: audio, CPU P/E topology, GPU
+omarchy-studio first-run [--no-audio] [--json]                   # hardware + read-only baseline recs (plays nothing; names audit)
 omarchy-studio doctor [--audit] [--json]                         # passive audio-doctor then config-audit (--audit: config only)
 omarchy-studio update [--apply] [--json]                         # version, local git state (no fetch/pull), migrations
 omarchy-studio help | -h | --help                                # usage without running
 ```
 
-Exit codes: `0` ok, `1` finding or failed step, `2` bad usage (nothing run). `status`, `detect`, `doctor`, and `update` never change audio settings; `install` and `undo` never use sudo.
+- `first-run` is read-only and plays nothing: by default it adds one passive `pw-metadata -n settings 0` read for the live graph clock; `--no-audio` reads `/proc`, `/sys`, and config files only (no PipeWire tool, safe under an audio hold). It names `omarchy-audio-audit --first-run` as the next step and never starts it.
+- Fresh-install migration marking: when neither the install manifest nor `~/.local/state/omarchy-studio/migrations/` existed before `omarchy-studio install`, bundled migrations are recorded as applied once the manifest is written (even if `install.sh` exits 1 after placing the kit), without running them, so `omarchy-studio update` shows none pending. Reinstalls, upgrades, and reinstalls after `undo` (which keeps `~/.local/state/omarchy-studio/`) are not fresh installs, so pending migrations remain pending for `omarchy-studio update --apply`.
+- Exit codes: `0` ok, `1` finding or failed step, `2` bad usage (nothing run). `status`, `detect`, `first-run`, `doctor`, and `update` never change audio settings. `undo` never uses sudo; `install` uses sudo only for the single `sudo pacman -S --needed ...` call of `--install-deps` without `--dry-run` (with `--json`, `--install-deps` requires `--dry-run`, exit 2 otherwise).
 
 ## config-audit: catch config traps before they break audio
 
