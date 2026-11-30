@@ -179,7 +179,7 @@ audit/omarchy-studio-freeze -h | --help                         # usage without 
 
 - Audio stack tracked: kernel, pipewire, wireplumber, wine, yabridge, nvidia. State: `$XDG_STATE_HOME/omarchy-studio/freeze.state.json`; snapshots: `$XDG_STATE_HOME/omarchy-studio/version-snapshots/`. `--dry-run` writes nothing.
 - `freeze` prints the pacman `IgnorePkg` / `--ignore` and snapper pre/post commands for the user to run; nothing is held until they do. Freezing again while frozen keeps the baseline and the later expiry (it never shortens; `unfreeze` first to shorten).
-- `--json`, `--dry-run`, and `-h` / `--help` are accepted in any position. Schema: `omarchy-studio.freeze.v1`. Exit codes: `0` ok (drift is reported, not an error), `1` error (pacman unreadable, corrupt state, no snapshot to compare), `2` bad usage.
+- `--json` and `-h` / `--help` are accepted in any position; `--dry-run` goes after `freeze` or `unfreeze`. Schema: `omarchy-studio.freeze.v1`. Exit codes: `0` ok (drift is reported, not an error), `1` error (pacman unreadable, corrupt state, no snapshot to compare), `2` bad usage.
 
 ## omarchy-studio-runtime: Wine and yabridge runtime health
 
@@ -201,7 +201,7 @@ audit/omarchy-studio-runtime -h | --help             # usage without auditing
 
 ## omarchy-studio-stems: stem delivery validator and manifest
 
-`audit/omarchy-studio-stems` (checkout only) validates a stem delivery and writes a manifest. PATH is a directory (every `*.wav` / `*.wave` in it, not recursive) or a WAV file. It never plays audio and never modifies a file.
+`audit/omarchy-studio-stems` (checkout only) validates a stem delivery and prints a manifest (`--json` on stdout). PATH is a directory (every `*.wav` / `*.wave` in it, not recursive) or a WAV file. It never plays audio and never modifies a file.
 
 ```
 audit/omarchy-studio-stems PATH [PATH ...]           # text report
