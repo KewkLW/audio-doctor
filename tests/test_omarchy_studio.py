@@ -396,6 +396,49 @@ class InstallUndoTests(Scratch):
         self.assertEqual(tree(self.home), [])
         self.assertEqual(self.guard_calls(allow=("lsusb",)), [])
 
+    def test_installed_status_gates_module_rows_on_detect(self):
+        # REVIEW.md rule 2: installed on a machine where modules/rme-adi2/detect says absent, status shows
+        # zero RME lines or entries; with detect present, the module row is back.
+        r = self.cli("install", "--no-start", timeout=300)
+        self.assertEqual(r.returncode, 0, r.stdout[-3000:] + r.stderr[-2000:])
+        with open(os.path.join(self.home, ".local", "share", "audio-doctor", "install-manifest")) as f:
+            self.assertIn("\trme-adi2", f.read())   # the manifest does list the module
+        stub = os.path.join(self.tmp, "stub")
+        lsusb = os.path.join(stub, "lsusb")
+        for present in (False, True):
+            if present:   # an lsusb that finds the ADI-2 (detect reads lsusb -d only)
+                write(lsusb, f'#!/bin/sh\necho "lsusb $*" >>"{self.called}"\nexit 0\n')
+                os.chmod(lsusb, 0o755)
+                self.env["PATH"] = f"{stub}:{self.env['PATH']}"
+            r = self.cli("status")
+            self.assertEqual((r.returncode, r.stderr), (0, ""), present)
+            self.assertIn("Installed: yes", r.stdout)
+            self.assertEqual("module rme-adi2" in r.stdout, present, r.stdout)
+            if not present:
+                for word in ("rme-adi2", "RME", "ADI-2", "2a39"):
+                    self.assertNotIn(word, r.stdout, word)
+            r = self.cli("status", "--json")
+            self.assertEqual((r.returncode, r.stderr), (0, ""), present)
+            d = json.loads(r.stdout)
+            self.assertTrue(d["install"]["installed"])
+            names = [m["name"] for m in d["install"]["modules"]]
+            self.assertEqual(names, ["rme-adi2"] if present else [], present)
+            if present:
+                self.assertEqual(d["install"]["modules"], [{"name": "rme-adi2", "present": True}])
+            else:
+                for word in ("rme-adi2", "RME", "ADI-2", "2a39"):
+                    self.assertNotIn(word, r.stdout, word)
+        r = self.cli("undo", timeout=300)
+        self.assertEqual(r.returncode, 0, r.stdout[-3000:])
+        self.assertEqual(self.guard_calls(allow=("lsusb",)), [])
+
+    def test_tilde_only_rewrites_whole_home_components(self):
+        m = load_cli()
+        self.assertEqual(m.tilde("/h/u", "/h/u"), "~")
+        self.assertEqual(m.tilde("/h/u/x and /h/u", "/h/u"), "~/x and ~")
+        self.assertEqual(m.tilde("/h/user2/x", "/h/u"), "/h/user2/x")
+        self.assertEqual(m.tilde("/h/u.bak", "/h/u"), "/h/u.bak")
+
 
 class UpdateTests(Scratch):
     def setUp(self):
@@ -426,6 +469,14 @@ class UpdateTests(Scratch):
         self.assertEqual(sorted(os.listdir(mdir)), ["202612010000-a", "202612020000-b"])
         self.assertEqual([p["id"] for p in self.m.migration_state(self.genv, reg)["pending"]],
                          ["202612030000-c", "202612040000-d"])
+
+    def test_unwritable_migrations_dir_is_a_reported_failure_not_a_traceback(self):
+        state = os.path.join(self.home, ".local", "state")
+        write(os.path.join(state, "omarchy-studio"), "a file where the state dir should be\n")
+        logs = []
+        reg = [{"id": "202612010000-a", "run": lambda e: True}, {"id": "202612020000-b", "run": lambda e: True}]
+        self.assertEqual(self.m.apply_migrations(self.genv, reg, log=logs.append), ([], "202612010000-a"))
+        self.assertTrue(any("could not record 202612010000-a" in ln for ln in logs), logs)
 
     def test_update_cli_reports_and_apply_with_empty_registry_writes_nothing(self):
         r = self.cli("update")

@@ -105,7 +105,9 @@ def tilde(s, home=None):
     home = home or os.environ.get("HOME") or ""
     if not isinstance(s, str) or not home or home == "/":
         return s
-    return s.replace(home.rstrip("/"), "~")
+    import re
+    # Only whole path components: /home/u -> ~, /home/u/x -> ~/x, but /home/user2 stays as it is.
+    return re.sub(re.escape(home.rstrip("/")) + r"(?=/|$|[^\w.-])", "~", s)
 
 
 def run(cmd, timeout=10, **kw):
@@ -443,8 +445,20 @@ def installed_state(env=None):
                 u["active"] = None
             st["unit"] = u
         elif t == "m":
-            st["modules"].append({"name": x or os.path.basename(p), "present": os.path.isdir(p)})
+            name = x or os.path.basename(p)
+            # REVIEW.md rule 2: a module whose detect says absent gets no row at all (no name, no count).
+            if module_detected(name, p):
+                st["modules"].append({"name": name, "present": os.path.isdir(p)})
     return st
+
+
+def module_detected(name, installed_dir):
+    """A module's own detect decides (exit 0 = its device is here): the installed kit copy first, else this
+    checkout's. No executable detect counts as absent, as install.sh skips such a module."""
+    for d in (os.path.join(installed_dir, "detect"), os.path.join(REPO, "modules", name, "detect")):
+        if os.path.isfile(d) and os.access(d, os.X_OK):
+            return run([d], timeout=5)[0] == 0
+    return False
 
 
 def print_state(st):
@@ -506,9 +520,13 @@ def apply_migrations(env=None, registry=None, log=print):
             ok = False
         if not ok:
             return applied, m["id"]
-        os.makedirs(mdir, exist_ok=True)
-        with open(os.path.join(mdir, m["id"]), "w"):
-            pass
+        try:
+            os.makedirs(mdir, exist_ok=True)
+            with open(os.path.join(mdir, m["id"]), "w"):
+                pass
+        except OSError as e:   # applied but not recorded: report it and stop, so it is not run twice unnoticed
+            log(f"    could not record {m['id']} in {tilde(mdir)}: {e}")
+            return applied, m["id"]
         applied.append(m["id"])
     return applied, None
 
@@ -585,7 +603,7 @@ def run_script(name, args, js):
 
 def cmd_install(opts, js):
     args = [o for o in ("--start", "--no-start", "--force", "--link") if o in opts]
-    if js and "--start" not in args:
+    if js and "--start" not in args and "--no-start" not in args:
         args.append("--no-start")   # never prompt when the output is for a machine
     if not js:
         print(f"== install.sh {' '.join(args)}".rstrip(), flush=True)
