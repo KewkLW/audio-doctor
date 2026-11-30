@@ -73,6 +73,8 @@ class CliHelpAndSafetyTests(unittest.TestCase):
             ("audit/omarchy-studio-session", "usage: omarchy-studio-session"),
             ("audit/omarchy-studio-rates", "usage: omarchy-studio-rates"),
             ("audit/omarchy-studio-freeze", "usage: omarchy-studio-freeze"),
+            ("audit/omarchy-studio-runtime", "usage: omarchy-studio-runtime"),
+            ("audit/omarchy-studio-stems", "usage: omarchy-studio-stems"),
             ("audit/plugin-compat-db", "usage: plugin-compat-db"),
             ("omarchy-studio", "usage: omarchy-studio"),
         ]
@@ -116,6 +118,12 @@ class CliHelpAndSafetyTests(unittest.TestCase):
             ("audit/omarchy-studio-freeze", ("--no-such-flag",)),
             ("audit/omarchy-studio-freeze", ("no-such-cmd",)),
             ("audit/omarchy-studio-freeze", ("freeze", "--days", "0")),
+            ("audit/omarchy-studio-runtime", ("--no-such-flag",)),
+            ("audit/omarchy-studio-runtime", ("--orphan-age", "-1")),
+            ("audit/omarchy-studio-runtime", ("--wine",)),
+            ("audit/omarchy-studio-stems", ("--no-such-flag",)),
+            ("audit/omarchy-studio-stems", ()),
+            ("audit/omarchy-studio-stems", ("--bits", "12", "/tmp")),
             ("audit/plugin-compat-db", ("--no-such-flag",)),
             ("audit/plugin-compat-db", ("no-such-cmd",)),
             ("audit/plugin-compat-db", ("diff", "onlyone")),
@@ -360,6 +368,63 @@ class CliHelpAndSafetyTests(unittest.TestCase):
         self.assertIs(d["dry_run"], True)
         self.assertIs(d["was_frozen"], False)
         self.assertIs(d["removed"], False)
+
+        self.assert_guard_unused()
+        self.assertFalse(os.path.exists(os.path.join(self.home, ".local", "state")))
+
+    def test_json_smoke_studio_runtime_and_stems(self):
+        # Strict RFC 8259 --json smoke checks for audit/omarchy-studio-runtime and
+        # audit/omarchy-studio-stems (offline, read-only, no guard stubs).
+        import struct
+        import wave
+
+        def _reject_constant(val):
+            raise ValueError(f"Non-RFC-8259 JSON constant: {val}")
+
+        # 1. audit/omarchy-studio-runtime --json (offline stubs, empty /proc)
+        proc = os.path.join(self.tmp, "proc")
+        os.makedirs(proc)
+        env_rt = self.env.copy()
+        env_rt.update({
+            "OMARCHY_STUDIO_RUNTIME_WINE": "none",
+            "OMARCHY_STUDIO_RUNTIME_YABRIDGECTL": "none",
+            "OMARCHY_STUDIO_RUNTIME_PROC": proc,
+        })
+        r = sp.run([os.path.join(REPO, "audit/omarchy-studio-runtime"), "--json"],
+                   env=env_rt, capture_output=True, text=True, timeout=15)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stderr, "")
+        d = json.loads(r.stdout, parse_constant=_reject_constant)
+        self.assertEqual(d["schema"], "omarchy-studio.runtime.v1")
+        self.assertEqual(d["command"], "omarchy-studio-runtime")
+        self.assertEqual(d["tool"], "audit/omarchy-studio-runtime")
+        self.assertIs(d["read_only"], True)
+        self.assertEqual(d["verdict"], "INFO")
+        self.assertTrue({"versions", "yabridge_config", "prefixes", "wineservers", "findings", "summary"} <= set(d.keys()), d.keys())
+        self.assertEqual(d["versions"]["wine"]["status"], "absent")
+        self.assertEqual(d["versions"]["yabridgectl"]["status"], "absent")
+
+        # 2. audit/omarchy-studio-stems --json over two synthetic 16-bit 48kHz stereo WAV stems
+        stems_dir = os.path.join(self.tmp, "stems")
+        os.makedirs(stems_dir)
+        for name in ("kick.wav", "bass.wav"):
+            with wave.open(os.path.join(stems_dir, name), "wb") as w:
+                w.setnchannels(2)
+                w.setsampwidth(2)
+                w.setframerate(48000)
+                w.writeframes(struct.pack("<hh", 10000, -10000) * 480)
+        r = sp.run([os.path.join(REPO, "audit/omarchy-studio-stems"), "--json", stems_dir],
+                   env=self.env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stderr, "")
+        d = json.loads(r.stdout, parse_constant=_reject_constant)
+        self.assertEqual(d["schema"], "omarchy-studio.stems.v1")
+        self.assertEqual(d["tool"], "omarchy-studio-stems")
+        self.assertIs(d["read_only"], True)
+        self.assertIs(d["summary"]["deliverable"], True)
+        self.assertEqual(d["summary"]["stems"], 2)
+        self.assertEqual(d["summary"]["errors"], 0)
+        self.assertEqual(d["summary"]["sample_rate"], 48000)
 
         self.assert_guard_unused()
         self.assertFalse(os.path.exists(os.path.join(self.home, ".local", "state")))

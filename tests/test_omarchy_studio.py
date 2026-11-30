@@ -997,11 +997,12 @@ class InstallDepsTests(Scratch):
 
 DELEGATED = {"session": "omarchy-studio-session", "rates": "omarchy-studio-rates",
              "freeze": "omarchy-studio-freeze",
+             "runtime": "omarchy-studio-runtime", "stems": "omarchy-studio-stems",
              "plugins inventory": "plugin-inventory", "plugins compat": "plugin-compat-db"}
 
 
 class DelegateStubTests(Scratch):
-    """session, rates, freeze and plugins against stub kit tools: the exact argv, stdin and exit code handed through."""
+    """session, rates, freeze, runtime, stems and plugins against stub kit tools: the exact argv, stdin and exit code handed through."""
 
     def setUp(self):
         super().setUp()
@@ -1042,6 +1043,10 @@ class DelegateStubTests(Scratch):
             (["freeze", "status"], ["omarchy-studio-freeze", "status"]),
             (["freeze", "freeze", "--days", "14", "--dry-run"], ["omarchy-studio-freeze", "freeze", "--days", "14", "--dry-run"]),
             (["freeze", "bundle-diff", "--previous"], ["omarchy-studio-freeze", "bundle-diff", "--previous"]),
+            (["runtime"], ["omarchy-studio-runtime"]),
+            (["runtime", "--show-paths", "--orphan-age", "60"], ["omarchy-studio-runtime", "--show-paths", "--orphan-age", "60"]),
+            (["stems", "/tmp/stems", "--rate", "48000", "--bits", "24"],
+             ["omarchy-studio-stems", "/tmp/stems", "--rate", "48000", "--bits", "24"]),
             (["plugins"], ["plugin-inventory"]),
             (["plugins", "--no-yabridge", "--lv2-dir", "/x"], ["plugin-inventory", "--no-yabridge", "--lv2-dir", "/x"]),
             (["plugins", "inventory", "--vst3-dir", "d"], ["plugin-inventory", "--vst3-dir", "d"]),
@@ -1053,6 +1058,8 @@ class DelegateStubTests(Scratch):
             (["session", "whitelist", "add", "status"], ["omarchy-studio-session", "whitelist", "add", "status"]),
             (["rates", "--bogus"], ["omarchy-studio-rates", "--bogus"]),
             (["freeze", "--bogus"], ["omarchy-studio-freeze", "--bogus"]),
+            (["runtime", "--bogus"], ["omarchy-studio-runtime", "--bogus"]),
+            (["stems", "--bogus"], ["omarchy-studio-stems", "--bogus"]),
         ]
         for args, want in cases:
             open(self.log, "w").close()
@@ -1072,6 +1079,12 @@ class DelegateStubTests(Scratch):
             (["--json", "freeze", "status"], ["omarchy-studio-freeze", "--json", "status"]),
             (["freeze", "status", "--json"], ["omarchy-studio-freeze", "status", "--json"]),
             (["freeze", "--json", "status"], ["omarchy-studio-freeze", "--json", "status"]),
+            (["--json", "runtime"], ["omarchy-studio-runtime", "--json"]),
+            (["runtime", "--json"], ["omarchy-studio-runtime", "--json"]),
+            (["--json", "runtime", "--show-paths"], ["omarchy-studio-runtime", "--json", "--show-paths"]),
+            (["--json", "stems", "/tmp/stems"], ["omarchy-studio-stems", "--json", "/tmp/stems"]),
+            (["stems", "/tmp/stems", "--json"], ["omarchy-studio-stems", "/tmp/stems", "--json"]),
+            (["stems", "--json", "/tmp/stems"], ["omarchy-studio-stems", "--json", "/tmp/stems"]),
             (["--json", "plugins"], ["plugin-inventory", "--json"]),
             (["plugins", "--json"], ["plugin-inventory", "--json"]),
             (["--json", "plugins", "inventory"], ["plugin-inventory", "--json"]),
@@ -1087,6 +1100,14 @@ class DelegateStubTests(Scratch):
             (["-h", "freeze"], ["omarchy-studio-freeze", "--help"]),
             (["freeze", "--help"], ["omarchy-studio-freeze", "--help"]),
             (["freeze", "-h"], ["omarchy-studio-freeze", "-h"]),
+            (["--help", "runtime"], ["omarchy-studio-runtime", "--help"]),
+            (["-h", "runtime"], ["omarchy-studio-runtime", "--help"]),
+            (["runtime", "--help"], ["omarchy-studio-runtime", "--help"]),
+            (["runtime", "-h"], ["omarchy-studio-runtime", "-h"]),
+            (["--help", "stems"], ["omarchy-studio-stems", "--help"]),
+            (["-h", "stems"], ["omarchy-studio-stems", "--help"]),
+            (["stems", "--help"], ["omarchy-studio-stems", "--help"]),
+            (["stems", "-h"], ["omarchy-studio-stems", "-h"]),
             (["plugins", "inventory", "--help"], ["plugin-inventory", "--help"]),
             (["--help", "plugins", "compat"], ["plugin-compat-db", "--help"]),
             (["plugins", "compat", "-h"], ["plugin-compat-db", "-h"]),
@@ -1103,6 +1124,7 @@ class DelegateStubTests(Scratch):
         for rc in ("0", "1", "2", "3"):
             self.env["STUB_RC"] = rc
             for args in (["session", "status"], ["rates", "render"], ["freeze", "status"],
+                         ["runtime"], ["stems", "/tmp/stems"],
                          ["plugins"], ["plugins", "compat", "grade"]):
                 r = self.run_cli(*args, stdin=f"in-{rc}\n")
                 self.assertEqual(r.returncode, int(rc), args)
@@ -1122,8 +1144,10 @@ class DelegateStubTests(Scratch):
         # flags before the subcommand that omarchy-studio does not know, and a delegate word after another
         # command, are omarchy-studio's own usage errors
         for args in (["--dry-run", "session", "on"], ["--days", "7", "freeze", "freeze"],
+                     ["--show-paths", "runtime"], ["--rate", "48000", "stems", "/x"],
                      ["--db", "x", "plugins", "compat"], ["status", "session"],
-                     ["status", "freeze"], ["detect", "plugins"], ["doctor", "rates"]):
+                     ["status", "freeze"], ["status", "runtime"], ["detect", "stems"],
+                     ["detect", "plugins"], ["doctor", "rates"]):
             r = self.run_cli(*args)
             self.assertEqual(r.returncode, 2, args)
             self.assertEqual(r.stdout, "", args)
@@ -1152,6 +1176,7 @@ class DelegateStubTests(Scratch):
         self.env["PATH"] = f"{bindir}:{self.env['PATH']}"
         for args, tool in ((["session", "status"], "omarchy-studio-session"), (["rates", "render"], "omarchy-studio-rates"),
                            (["freeze", "status"], "omarchy-studio-freeze"),
+                           (["runtime"], "omarchy-studio-runtime"), (["stems", "/x"], "omarchy-studio-stems"),
                            (["plugins"], "plugin-inventory"), (["plugins", "compat", "grade"], "plugin-compat-db")):
             open(self.log, "w").close()
             r = self.run_cli(*args)
@@ -1171,6 +1196,8 @@ class DelegateStubTests(Scratch):
         for args, tool, command in ((["session", "status"], "omarchy-studio-session", "session"),
                                     (["rates", "render"], "omarchy-studio-rates", "rates"),
                                     (["freeze", "status"], "omarchy-studio-freeze", "freeze"),
+                                    (["runtime"], "omarchy-studio-runtime", "runtime"),
+                                    (["stems", "/x"], "omarchy-studio-stems", "stems"),
                                     (["plugins"], "plugin-inventory", "plugins inventory"),
                                     (["plugins", "compat", "grade"], "plugin-compat-db", "plugins compat")):
             r = self.run_cli(*args)
@@ -1192,6 +1219,10 @@ class DelegateStubTests(Scratch):
         self.assertEqual(m.parse_args(["--json", "rates", "apply", "--dry-run"]), ("rates", ["apply", "--dry-run"], True, False))
         self.assertEqual(m.parse_args(["--json", "freeze", "freeze", "--days", "7", "--dry-run"]),
                          ("freeze", ["freeze", "--days", "7", "--dry-run"], True, False))
+        self.assertEqual(m.parse_args(["--json", "runtime", "--show-paths"]),
+                         ("runtime", ["--show-paths"], True, False))
+        self.assertEqual(m.parse_args(["--json", "stems", "/tmp/stems", "--rate", "48000"]),
+                         ("stems", ["/tmp/stems", "--rate", "48000"], True, False))
         self.assertEqual(m.parse_args(["-h", "plugins"]), ("plugins", [], False, True))
         self.assertEqual(m.parse_args(["plugins", "compat", "--help"]), ("plugins", ["compat", "--help"], False, False))
         with self.assertRaises(m.Usage):
@@ -1219,6 +1250,10 @@ class DelegateRealToolTests(Scratch):
                  (["rates", "--help"], "usage: omarchy-studio-rates"), (["-h", "rates"], "usage: omarchy-studio-rates"),
                  (["freeze", "--help"], "usage: omarchy-studio-freeze"), (["--help", "freeze"], "usage: omarchy-studio-freeze"),
                  (["-h", "freeze"], "usage: omarchy-studio-freeze"),
+                 (["runtime", "--help"], "usage: omarchy-studio-runtime"), (["--help", "runtime"], "usage: omarchy-studio-runtime"),
+                 (["-h", "runtime"], "usage: omarchy-studio-runtime"),
+                 (["stems", "--help"], "usage: omarchy-studio-stems"), (["--help", "stems"], "usage: omarchy-studio-stems"),
+                 (["-h", "stems"], "usage: omarchy-studio-stems"),
                  (["plugins", "inventory", "--help"], "usage: plugin-inventory"),
                  (["plugins", "compat", "--help"], "usage: plugin-compat-db"),
                  (["--help", "plugins", "compat"], "usage: plugin-compat-db"),
@@ -1228,10 +1263,10 @@ class DelegateRealToolTests(Scratch):
             self.assertEqual(r.returncode, 0, (args, r.stderr))
             self.assertIn(want, r.stdout, args)
         r = self.cli("--help")
-        for w in ("session", "rates", "freeze", "plugins [inventory|compat]"):
+        for w in ("session", "rates", "freeze", "runtime", "stems", "plugins [inventory|compat]"):
             self.assertIn(w, r.stdout)
         d = json.loads(self.cli("--json", "--help").stdout)
-        self.assertTrue({"session", "rates", "freeze", "plugins"} <= set(d["commands"]))
+        self.assertTrue({"session", "rates", "freeze", "runtime", "stems", "plugins"} <= set(d["commands"]))
         self.assertEqual(tree(self.home), [])
         self.assertEqual(self.guard_calls(), [])
 
@@ -1241,6 +1276,8 @@ class DelegateRealToolTests(Scratch):
                  ["--json", "rates", "apply", "--bogus"], ["rates", "render", "extra"],
                  ["freeze"], ["freeze", "--bogus"], ["freeze", "bogus"], ["--json", "freeze", "bogus"],
                  ["freeze", "status", "--bogus"], ["freeze", "freeze", "--days", "0"],
+                 ["runtime", "--bogus"], ["--json", "runtime", "--bogus"], ["runtime", "--orphan-age", "-1"],
+                 ["stems"], ["stems", "--bogus"], ["stems", "--bits", "12", "/tmp"],
                  ["plugins", "bogus"], ["plugins", "--bogus"], ["plugins", "inventory", "--bogus"],
                  ["--json", "plugins", "inventory", "--bogus"], ["plugins", "compat"], ["plugins", "compat", "bogus"],
                  ["plugins", "compat", "--bogus"], ["plugins", "compat", "grade", "--bogus"], ["--json", "plugins", "compat", "nope"]]
@@ -1251,9 +1288,20 @@ class DelegateRealToolTests(Scratch):
             self.assertNotIn("Traceback", r.stderr, args)
             self.assertTrue(r.stderr.strip(), args)
             self.assertEqual(tree(self.home), [], args)   # no state, config, backup or database written
+        # stems emits structured JSON on stdout for usage errors when --json is given
+        r = self.cli("--json", "stems", "--bogus")
+        self.assertEqual(r.returncode, 2, (r.stdout, r.stderr))
+        self.assertEqual(r.stderr, "")
+        d = json.loads(r.stdout)
+        self.assertEqual(d["schema"], "omarchy-studio.stems.v1")
+        self.assertIs(d["usage_error"], True)
+        self.assertEqual(tree(self.home), [])
         self.assertEqual(self.guard_calls(), [])           # no systemctl, no pw-metadata, nothing audio
 
     def test_json_before_and_after_the_subcommand(self):
+        import struct
+        import wave
+
         db = os.path.join(self.tmp, "compat.db")
         pac_stub = os.path.join(self.tmp, "pacstub")
         os.makedirs(pac_stub)
@@ -1261,12 +1309,27 @@ class DelegateRealToolTests(Scratch):
         write(pac_p, '#!/bin/sh\nif [ "$1" = "-Q" ]; then\n  printf "linux 6.12.1-arch1-1\\npipewire 1:1.2.7-1\\n"\n  exit 0\nfi\nexit 1\n')
         os.chmod(pac_p, 0o755)
         self.env["PATH"] = f"{pac_stub}:{self.env['PATH']}"
+        proc = os.path.join(self.tmp, "proc")
+        os.makedirs(proc)
+        self.env["OMARCHY_STUDIO_RUNTIME_WINE"] = "none"
+        self.env["OMARCHY_STUDIO_RUNTIME_YABRIDGECTL"] = "none"
+        self.env["OMARCHY_STUDIO_RUNTIME_PROC"] = proc
+        stems_dir = os.path.join(self.tmp, "stems")
+        os.makedirs(stems_dir)
+        for name in ("kick.wav", "bass.wav"):
+            with wave.open(os.path.join(stems_dir, name), "wb") as w:
+                w.setnchannels(2)
+                w.setsampwidth(2)
+                w.setframerate(48000)
+                w.writeframes(struct.pack("<hh", 10000, -10000) * 480)
         cases = [(["session", "status"], "omarchy-studio.session.v1"),
                  (["rates", "render"], "omarchy-studio.rates.v1"),
                  (["rates", "apply", "--dry-run"], "omarchy-studio.rates.v1"),
                  (["freeze", "status"], "omarchy-studio.freeze.v1"),
                  (["freeze", "freeze", "--days", "7", "--dry-run"], "omarchy-studio.freeze.v1"),
                  (["freeze", "unfreeze", "--dry-run"], "omarchy-studio.freeze.v1"),
+                 (["runtime"], "omarchy-studio.runtime.v1"),
+                 (["stems", stems_dir], "omarchy-studio.stems.v1"),
                  (["plugins"], "omarchy-studio.plugin-inventory.v1"),
                  (["plugins", "inventory"], "omarchy-studio.plugin-inventory.v1"),
                  (["plugins", "compat", "--db", db, "grade"], "omarchy-studio.plugin-compat-db.v1")]

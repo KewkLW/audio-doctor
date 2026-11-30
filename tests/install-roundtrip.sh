@@ -26,7 +26,7 @@
 set -u
 REPO=$(cd "$(dirname "$(realpath "$0")")/.." && pwd)
 CYCLES=${1:-2}
-KIT=(audio-doctor config-audit whatis omarchy-audio-audit omarchy-audio-watch footprint pw-err-watch plugin-inventory omarchy-studio-session omarchy-studio-rates omarchy-studio-freeze plugin-compat-db omarchy-studio)
+KIT=(audio-doctor config-audit whatis omarchy-audio-audit omarchy-audio-watch footprint pw-err-watch plugin-inventory omarchy-studio-session omarchy-studio-rates omarchy-studio-freeze omarchy-studio-runtime omarchy-studio-stems plugin-compat-db omarchy-studio)
 UNIT=omarchy-audio-watch.service
 FAIL=0
 ok()  { echo "  ok    $*"; }
@@ -121,6 +121,8 @@ for c in $(seq 1 "$CYCLES"); do
   run omarchy-studio-session 'usage: omarchy-studio-session' --help
   run omarchy-studio-rates 'usage: omarchy-studio-rates' --help
   run omarchy-studio-freeze 'usage: omarchy-studio-freeze' --help
+  run omarchy-studio-runtime 'usage: omarchy-studio-runtime' --help
+  run omarchy-studio-stems 'usage: omarchy-studio-stems' --help
   run plugin-compat-db 'usage: plugin-compat-db' --help
   run omarchy-studio 'usage: omarchy-studio' --help
   run omarchy-studio 'Installed: yes' status
@@ -150,21 +152,21 @@ for c in $(seq 1 "$CYCLES"); do
   so=$("${ES[@]}" timeout 20 "$H/.local/bin/omarchy-audio-audit" --no-such-flag 2>/dev/null)
   [ $r = 2 ] && [ -z "$so" ] && echo "$o" | grep -q 'unknown argument: --no-such-flag' && echo "$o" | grep -q '^usage: omarchy-audio-audit' \
     && ok "omarchy-audio-audit --no-such-flag -> exit 2, usage on stderr, nothing on stdout" || bad "omarchy-audio-audit --no-such-flag -> exit $r"
-  for cmd in pw-err-watch plugin-inventory omarchy-studio-session plugin-compat-db omarchy-studio; do
+  for cmd in pw-err-watch plugin-inventory omarchy-studio-session omarchy-studio-stems plugin-compat-db omarchy-studio; do
     o=$("${ES[@]}" timeout 20 "$H/.local/bin/$cmd" --no-such-flag 2>&1 >/dev/null); r=$?
     so=$("${ES[@]}" timeout 20 "$H/.local/bin/$cmd" --no-such-flag 2>/dev/null)
     [ $r = 2 ] && [ -z "$so" ] && echo "$o" | grep -q "^usage: $cmd" \
       && ok "$cmd --no-such-flag -> exit 2, usage on stderr, nothing on stdout" || bad "$cmd --no-such-flag -> exit $r"
   done
-  for cmd in omarchy-studio-rates omarchy-studio-freeze; do
+  for cmd in omarchy-studio-rates omarchy-studio-freeze omarchy-studio-runtime; do
     o=$("${ES[@]}" timeout 20 "$H/.local/bin/$cmd" --no-such-flag 2>&1 >/dev/null); r=$?
     so=$("${ES[@]}" timeout 20 "$H/.local/bin/$cmd" --no-such-flag 2>/dev/null)
-    [ $r = 2 ] && [ -z "$so" ] && echo "$o" | grep -q "$cmd: unknown option: --no-such-flag" \
+    [ $r = 2 ] && [ -z "$so" ] && echo "$o" | grep -qE "$cmd: unknown (option|argument): --no-such-flag" \
       && echo "$o" | grep -q "try '$cmd --help'" \
       && ok "$cmd --no-such-flag -> exit 2, error on stderr, nothing on stdout" || bad "$cmd --no-such-flag -> exit $r"
   done
-  [ ! -s "$S/stub/called" ] && ok "omarchy-audio-audit / pw-err-watch / plugin-inventory / omarchy-studio-session / omarchy-studio-rates / omarchy-studio-freeze / plugin-compat-db / omarchy-studio --help / bad flag ran no pw-cat, pw-play, pw-metadata, sudo or stress-ng" \
-    || bad "omarchy-audio-audit / pw-err-watch / plugin-inventory / omarchy-studio-session / omarchy-studio-rates / omarchy-studio-freeze / plugin-compat-db / omarchy-studio --help / bad flag executed: $(cat "$S/stub/called")"
+  [ ! -s "$S/stub/called" ] && ok "omarchy-audio-audit / pw-err-watch / plugin-inventory / omarchy-studio-session / omarchy-studio-rates / omarchy-studio-freeze / omarchy-studio-runtime / omarchy-studio-stems / plugin-compat-db / omarchy-studio --help / bad flag ran no pw-cat, pw-play, pw-metadata, sudo or stress-ng" \
+    || bad "omarchy-audio-audit / pw-err-watch / plugin-inventory / omarchy-studio-session / omarchy-studio-rates / omarchy-studio-freeze / omarchy-studio-runtime / omarchy-studio-stems / plugin-compat-db / omarchy-studio --help / bad flag executed: $(cat "$S/stub/called")"
   [ ! -e "$AS" ] && ok "omarchy-audio-audit --help / bad flag left no audit state dir" || bad "omarchy-audio-audit --help / bad flag created $AS"
 
   # Bytecode next to the commands must all come from install.sh (it is in the manifest).
@@ -215,6 +217,8 @@ for pair in \
   "audit/omarchy-studio-session:omarchy-studio-session" \
   "audit/omarchy-studio-rates:omarchy-studio-rates" \
   "audit/omarchy-studio-freeze:omarchy-studio-freeze" \
+  "audit/omarchy-studio-runtime:omarchy-studio-runtime" \
+  "audit/omarchy-studio-stems:omarchy-studio-stems" \
   "audit/plugin-compat-db:plugin-compat-db" \
   "omarchy-studio:omarchy-studio"; do
   src=${pair%%:*} name=${pair#*:}
@@ -227,9 +231,11 @@ done
   && "${E[@]}" timeout 20 "$H/.local/bin/omarchy-studio-session" --help >/dev/null 2>&1 \
   && "${E[@]}" timeout 20 "$H/.local/bin/omarchy-studio-rates" --help >/dev/null 2>&1 \
   && "${E[@]}" timeout 20 "$H/.local/bin/omarchy-studio-freeze" --help >/dev/null 2>&1 \
+  && "${E[@]}" timeout 20 "$H/.local/bin/omarchy-studio-runtime" --help >/dev/null 2>&1 \
+  && "${E[@]}" timeout 20 "$H/.local/bin/omarchy-studio-stems" --help >/dev/null 2>&1 \
   && "${E[@]}" timeout 20 "$H/.local/bin/plugin-compat-db" --help >/dev/null 2>&1 \
   && "${E[@]}" timeout 20 "$H/.local/bin/omarchy-studio" --help >/dev/null 2>&1 \
-  && ok "linked pw-err-watch, plugin-inventory, omarchy-studio-session, omarchy-studio-rates, omarchy-studio-freeze, plugin-compat-db and omarchy-studio --help exit 0" || bad "linked --help failed"
+  && ok "linked pw-err-watch, plugin-inventory, omarchy-studio-session, omarchy-studio-rates, omarchy-studio-freeze, omarchy-studio-runtime, omarchy-studio-stems, plugin-compat-db and omarchy-studio --help exit 0" || bad "linked --help failed"
 out=$("${E[@]}" "$REPO/uninstall.sh" 2>&1); rc=$?
 [ $rc = 0 ] && [ -z "$(find "$H" -mindepth 1)" ] \
   && ok "uninstall after --link leaves zero leftovers" || { bad "uninstall after --link: exit $rc"; find "$H" -mindepth 1; }
