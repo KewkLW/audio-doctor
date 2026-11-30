@@ -26,7 +26,7 @@
 set -u
 REPO=$(cd "$(dirname "$(realpath "$0")")/.." && pwd)
 CYCLES=${1:-2}
-KIT=(audio-doctor config-audit whatis omarchy-audio-audit omarchy-audio-watch footprint)
+KIT=(audio-doctor config-audit whatis omarchy-audio-audit omarchy-audio-watch footprint pw-err-watch omarchy-studio)
 UNIT=omarchy-audio-watch.service
 FAIL=0
 ok()  { echo "  ok    $*"; }
@@ -99,6 +99,8 @@ for c in $(seq 1 "$CYCLES"); do
   while IFS=$'\t' read -r t p x; do n=$((n + 1)); [ -e "$p" ] || { missing=1; bad "manifest entry missing on disk: $p"; }; done <"$M"
   [ $missing = 0 ] && ok "all $n manifest entries exist"
   for k in "${KIT[@]}"; do [ -x "$H/.local/bin/$k" ] || bad "$k not executable in scratch bin"; done
+  [ -L "$H/.local/bin/omarchy-studio" ] && [ "$(readlink "$H/.local/bin/omarchy-studio")" = "$REPO/omarchy-studio" ] \
+    && ok "omarchy-studio is a symlink to the checkout" || bad "omarchy-studio symlink missing or wrong target"
   [ -f "$H/.config/systemd/user/$UNIT" ] && grep -q "ExecStart=$H/.local/bin/omarchy-audio-watch run" "$H/.config/systemd/user/$UNIT" \
     && ok "unit ExecStart points at the scratch bin" || bad "unit missing or ExecStart wrong"
   [ -f "$H/.claude/skills/audio-doctor/SKILL.md" ] && ok "skill placed" || bad "skill missing"
@@ -114,6 +116,9 @@ for c in $(seq 1 "$CYCLES"); do
   run whatis 'usage|whatis' --help
   run omarchy-audio-watch 'report|run'
   run footprint 'compare'
+  run pw-err-watch 'usage: pw-err-watch' --help
+  run omarchy-studio 'usage: omarchy-studio' --help
+  run omarchy-studio 'Installed: yes' status
   run config-audit 'config audit: [0-9]+ drop-ins read'
   run audio-doctor 'config audit: [0-9]+ drop-ins read' --audit
   if [ -x "$H/.local/bin/omarchy-audio-audit" ] && head -1 "$H/.local/bin/omarchy-audio-audit" | grep -q python3 \
@@ -140,8 +145,14 @@ for c in $(seq 1 "$CYCLES"); do
   so=$("${ES[@]}" timeout 20 "$H/.local/bin/omarchy-audio-audit" --no-such-flag 2>/dev/null)
   [ $r = 2 ] && [ -z "$so" ] && echo "$o" | grep -q 'unknown argument: --no-such-flag' && echo "$o" | grep -q '^usage: omarchy-audio-audit' \
     && ok "omarchy-audio-audit --no-such-flag -> exit 2, usage on stderr, nothing on stdout" || bad "omarchy-audio-audit --no-such-flag -> exit $r"
-  [ ! -s "$S/stub/called" ] && ok "omarchy-audio-audit --help / bad flag ran no pw-cat, pw-play, pw-metadata, sudo or stress-ng" \
-    || bad "omarchy-audio-audit --help / bad flag executed: $(cat "$S/stub/called")"
+  for cmd in pw-err-watch omarchy-studio; do
+    o=$("${ES[@]}" timeout 20 "$H/.local/bin/$cmd" --no-such-flag 2>&1 >/dev/null); r=$?
+    so=$("${ES[@]}" timeout 20 "$H/.local/bin/$cmd" --no-such-flag 2>/dev/null)
+    [ $r = 2 ] && [ -z "$so" ] && echo "$o" | grep -q "^usage: $cmd" \
+      && ok "$cmd --no-such-flag -> exit 2, usage on stderr, nothing on stdout" || bad "$cmd --no-such-flag -> exit $r"
+  done
+  [ ! -s "$S/stub/called" ] && ok "omarchy-audio-audit / pw-err-watch / omarchy-studio --help / bad flag ran no pw-cat, pw-play, pw-metadata, sudo or stress-ng" \
+    || bad "omarchy-audio-audit / pw-err-watch / omarchy-studio --help / bad flag executed: $(cat "$S/stub/called")"
   [ ! -e "$AS" ] && ok "omarchy-audio-audit --help / bad flag left no audit state dir" || bad "omarchy-audio-audit --help / bad flag created $AS"
 
   # Bytecode next to the commands must all come from install.sh (it is in the manifest).
@@ -177,6 +188,28 @@ for c in $(seq 1 "$CYCLES"); do
   [ -z "$stray" ] && ok "no empty directories left behind" || bad "directories left: $stray"
   rm -rf "$S"
 done
+
+echo; echo "== --link mode roundtrip"
+S=$(mktemp -d /tmp/ad-roundtrip.XXXXXX); H=$S/home; mkdir -p "$H"
+E=(env HOME="$H" XDG_CONFIG_HOME="$H/.config" XDG_DATA_HOME="$H/.local/share" XDG_STATE_HOME="$H/.local/state"
+       PATH="$H/.local/bin:$PATH")
+out=$("${E[@]}" "$REPO/install.sh" --link --no-start 2>&1); rc=$?
+M=$H/.local/share/audio-doctor/install-manifest
+[ $rc = 0 ] && echo "$out" | grep -q '^Done\.' \
+  && ok "install.sh --link --no-start exit 0, Done" || { bad "install --link: exit $rc"; echo "$out" | tail -8; }
+[ -L "$H/.local/bin/pw-err-watch" ] && [ "$(readlink "$H/.local/bin/pw-err-watch")" = "$REPO/audit/pw-err-watch" ] \
+  && grep -qF "$(printf 'l\t%s\t%s' "$H/.local/bin/pw-err-watch" "$REPO/audit/pw-err-watch")" "$M" \
+  && ok "pw-err-watch symlink placed and recorded in manifest" || bad "pw-err-watch symlink missing or not in manifest"
+[ -L "$H/.local/bin/omarchy-studio" ] && [ "$(readlink "$H/.local/bin/omarchy-studio")" = "$REPO/omarchy-studio" ] \
+  && grep -qF "$(printf 'l\t%s\t%s' "$H/.local/bin/omarchy-studio" "$REPO/omarchy-studio")" "$M" \
+  && ok "omarchy-studio symlink placed and recorded in manifest" || bad "omarchy-studio symlink missing or not in manifest"
+"${E[@]}" timeout 20 "$H/.local/bin/pw-err-watch" --help >/dev/null 2>&1 \
+  && "${E[@]}" timeout 20 "$H/.local/bin/omarchy-studio" --help >/dev/null 2>&1 \
+  && ok "linked pw-err-watch and omarchy-studio --help exit 0" || bad "linked --help failed"
+out=$("${E[@]}" "$REPO/uninstall.sh" 2>&1); rc=$?
+[ $rc = 0 ] && [ -z "$(find "$H" -mindepth 1)" ] \
+  && ok "uninstall after --link leaves zero leftovers" || { bad "uninstall after --link: exit $rc"; find "$H" -mindepth 1; }
+rm -rf "$S"
 
 echo; echo "== failure paths"
 S=$(mktemp -d /tmp/ad-roundtrip.XXXXXX); H=$S/home; mkdir -p "$H/.local/bin"

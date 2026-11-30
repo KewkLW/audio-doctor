@@ -68,6 +68,8 @@ class CliHelpAndSafetyTests(unittest.TestCase):
             ("omarchy-audio-audit", "usage: omarchy-audio-audit"),
             ("omarchy-audio-watch", "omarchy-audio-watch"),
             ("audit/footprint", "usage: footprint"),
+            ("audit/pw-err-watch", "usage: pw-err-watch"),
+            ("omarchy-studio", "usage: omarchy-studio"),
         ]
         for script, expected in cases:
             for flag in ("-h", "--help"):
@@ -93,6 +95,13 @@ class CliHelpAndSafetyTests(unittest.TestCase):
             ("audit/footprint", ("--no-such-flag",)),
             ("audit/footprint", ("compare", "onlyone")),
             ("audit/footprint", ("bad/name",)),
+            ("audit/pw-err-watch", ("--no-such-flag",)),
+            ("audit/pw-err-watch", ("--count",)),
+            ("audit/pw-err-watch", ("--count", "-1")),
+            ("audit/pw-err-watch", ("--interval", "0")),
+            ("omarchy-studio", ("--no-such-flag",)),
+            ("omarchy-studio", ("no-such-cmd",)),
+            ("omarchy-studio", ("install", "--start", "--no-start")),
         ]
         for script, args in cases:
             with self.subTest(script=script, args=args):
@@ -100,6 +109,72 @@ class CliHelpAndSafetyTests(unittest.TestCase):
                 self.assertEqual(r.returncode, 2, f"{script} {args}: rc={r.returncode} stdout={r.stdout} stderr={r.stderr}")
                 self.assertEqual(r.stdout, "")
                 self.assertTrue(r.stderr.strip())
+        self.assert_guard_unused()
+        self.assertFalse(os.path.exists(os.path.join(self.home, ".local", "state")))
+
+    def test_json_smoke_omarchy_studio_and_pw_err_watch(self):
+        # omarchy-studio --json smoke checks against an empty sysroot (offline, no guard stubs)
+        sysroot = os.path.join(self.tmp, "sysroot")
+        os.makedirs(sysroot)
+        env_os = self.env.copy()
+        env_os["OMARCHY_STUDIO_SYSROOT"] = sysroot
+
+        r = sp.run([os.path.join(REPO, "omarchy-studio"), "--json", "--help"],
+                   env=env_os, capture_output=True, text=True, timeout=15)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stderr, "")
+        d = json.loads(r.stdout)
+        self.assertIn("usage", d)
+        self.assertIn("version", d)
+        self.assertTrue({"install", "undo", "status", "detect", "doctor", "update"} <= set(d["commands"]))
+
+        for sub, expect_keys in (
+            ("status", {"command", "version", "install", "hardware"}),
+            ("detect", {"command", "hardware"}),
+            ("update", {"command", "version", "git", "migrations"}),
+        ):
+            with self.subTest(omarchy_studio_json=sub):
+                r = sp.run([os.path.join(REPO, "omarchy-studio"), sub, "--json"],
+                           env=env_os, capture_output=True, text=True, timeout=15)
+                self.assertEqual(r.returncode, 0, f"{sub}: stderr={r.stderr}")
+                self.assertEqual(r.stderr, "")
+                d = json.loads(r.stdout)
+                self.assertEqual(d["command"], sub)
+                self.assertTrue(expect_keys <= set(d.keys()), d.keys())
+
+        # audit/pw-err-watch --once --json with stub pw-top and stub lsusb (RME absent)
+        pw_stub = os.path.join(self.tmp, "pwstub")
+        os.makedirs(pw_stub)
+        lsusb_p = os.path.join(pw_stub, "lsusb")
+        with open(lsusb_p, "w") as f:
+            f.write("#!/bin/sh\nexit 1\n")
+        os.chmod(lsusb_p, 0o755)
+        pw_top_p = os.path.join(pw_stub, "pw-top")
+        with open(pw_top_p, "w") as f:
+            f.write(
+                "#!/bin/sh\n"
+                "cat <<'EOF'\n"
+                "S   ID  QUANT   RATE    WAIT    BUSY   W/Q   B/Q  ERR FORMAT           NAME\n"
+                "R   40    128  48000  10.0us   5.0us  0.01  0.01    2    S32LE 2 48000 alsa_output.usb-Generic-00.pro-output-0\n"
+                "R   41    128  48000  10.0us   5.0us  0.01  0.01    5    S32LE 2 48000 alsa_output.usb-RME_ADI-2_Pro__x-00.pro-output-0\n"
+                "EOF\n"
+            )
+        os.chmod(pw_top_p, 0o755)
+        env_pw = self.env.copy()
+        env_pw["PATH"] = f"{pw_stub}:{self.env['PATH']}"
+
+        r = sp.run([os.path.join(REPO, "audit/pw-err-watch"), "--once", "--json"],
+                   env=env_pw, capture_output=True, text=True, timeout=15)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stderr, "")
+        d = json.loads(r.stdout)
+        self.assertEqual(d["rme_module"], "off")
+        self.assertEqual(d["polls"], 1)
+        self.assertEqual(d["total_errors"], 0)
+        self.assertEqual(len(d["samples"]), 1)
+        self.assertIn("alsa_output.usb-Generic-00.pro-output-0#40", d["nodes"])
+        self.assertNotIn("alsa_output.usb-RME_ADI-2_Pro__x-00.pro-output-0#41", d["nodes"])
+
         self.assert_guard_unused()
         self.assertFalse(os.path.exists(os.path.join(self.home, ".local", "state")))
 
