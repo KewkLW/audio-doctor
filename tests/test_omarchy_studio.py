@@ -82,7 +82,8 @@ class CliUsageTests(Scratch):
         for args in (["--help"], ["-h"], ["help"], [], ["status", "--help"], ["install", "-h"]):
             r = self.cli(*args)
             self.assertEqual(r.returncode, 0, (args, r.stderr))
-            for c in ("install", "undo", "status", "detect", "doctor", "update", "--json"):
+            for c in ("install", "undo", "status", "detect", "first-run", "doctor", "update", "--json", "--install-deps",
+                      "--dry-run", "--no-audio"):
                 self.assertIn(c, r.stdout, args)
         r = self.cli("--json", "--help")
         self.assertEqual(r.returncode, 0)
@@ -95,7 +96,11 @@ class CliUsageTests(Scratch):
         cases = [["--bogus"], ["bogus"], ["install", "--bogus"], ["install", "--start", "--no-start"],
                  ["undo", "--force"], ["status", "--all"], ["detect", "-x"], ["doctor", "--fix"],
                  ["doctor", "--tone"], ["update", "--fetch"], ["--json", "install", "--nope"],
-                 ["install", "--bindir", "/tmp"], ["undo", "extra"]]
+                 ["install", "--bindir", "/tmp"], ["undo", "extra"],
+                 ["first-run", "--bogus"], ["first-run", "--dry-run"], ["first-run", "extra"], ["detect", "--no-audio"],
+                 ["install", "--dry-run"], ["install", "--no-audio"], ["install", "--first-run", "--bogus"],
+                 ["install", "--install-deps", "--json"], ["--json", "install", "--install-deps", "--force"],
+                 ["install", "--install-deps", "--yes"], ["status", "--install-deps"], ["update", "--dry-run"]]
         for args in cases:
             r = self.cli(*args)
             self.assertEqual(r.returncode, 2, (args, r.stdout, r.stderr))
@@ -111,17 +116,13 @@ class CliUsageTests(Scratch):
         self.assertEqual(m.parse_args(["status", "--json"])[:3], ("status", set(), True))
         self.assertEqual(m.parse_args(["--json", "doctor", "--audit"])[:3], ("doctor", {"--audit"}, True))
         self.assertEqual(m.parse_args(["install", "--force", "--link"])[1], {"--force", "--link"})
+        self.assertEqual(m.parse_args(["first-run", "--no-audio", "--json"])[:3], ("first-run", {"--no-audio"}, True))
+        self.assertEqual(m.parse_args(["--json", "install", "--install-deps", "--dry-run"])[1], {"--install-deps", "--dry-run"})
+        self.assertEqual(m.parse_args(["install", "--first-run", "--no-audio"])[1], {"--first-run", "--no-audio"})
 
 
-class HardwareFixtureTests(unittest.TestCase):
-    """detect_* against a fake /proc and /sys tree (serials in the fixture are made up)."""
-
-    def setUp(self):
-        self.root = tempfile.mkdtemp(prefix="os-hw-")
-        self.m = load_cli()
-
-    def tearDown(self):
-        shutil.rmtree(self.root, ignore_errors=True)
+class FixtureTree:
+    """A fake /proc and /sys tree under self.root (serials in the fixture are made up)."""
 
     def f(self, rel, text):
         write(os.path.join(self.root, rel), text)
@@ -166,6 +167,28 @@ class HardwareFixtureTests(unittest.TestCase):
         os.symlink(os.path.join(self.root, "sys/bus/pci/drivers/nvidia"), os.path.join(gpu, "driver"))
         self.link(gpu, "sys/class/drm/card0/device")
         os.makedirs(os.path.join(self.root, "sys/class/drm/card0-DP-1"))
+
+    def rme_and_pch(self):
+        self.f("proc/asound/cards",
+               " 0 [Pro00000000    ]: USB-Audio - ADI-2 Pro (00000000)\n"
+               "                      RME ADI-2 Pro (00000000) at usb-0000:00:14.0-2, high speed\n"
+               " 1 [PCH            ]: HDA-Intel - HDA Intel PCH\n"
+               "                      HDA Intel PCH at 0x6000000000 irq 200\n")
+        self.f("proc/asound/card0/usbid", "2a39:3fd2\n")
+        os.makedirs(os.path.join(self.root, "proc/asound/card1"))
+        self.link(self.pci("0000:00:1f.3", "0x040300"), "sys/class/sound/card1/device")
+        self.f("sys/devices/system/cpu/online", "0-1\n")
+
+
+class HardwareFixtureTests(FixtureTree, unittest.TestCase):
+    """detect_* against a fake /proc and /sys tree (serials in the fixture are made up)."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="os-hw-")
+        self.m = load_cli()
+
+    def tearDown(self):
+        shutil.rmtree(self.root, ignore_errors=True)
 
     def test_hybrid_intel_with_usb_interface(self):
         self.hybrid_intel()
@@ -242,15 +265,7 @@ class HardwareFixtureTests(unittest.TestCase):
 
     def test_rme_card_is_gated_on_the_module_detect(self):
         # An ADI-2 card in /proc/asound shows only while modules/rme-adi2/detect says present (lsusb stub).
-        self.f("proc/asound/cards",
-               " 0 [Pro00000000    ]: USB-Audio - ADI-2 Pro (00000000)\n"
-               "                      RME ADI-2 Pro (00000000) at usb-0000:00:14.0-2, high speed\n"
-               " 1 [PCH            ]: HDA-Intel - HDA Intel PCH\n"
-               "                      HDA Intel PCH at 0x6000000000 irq 200\n")
-        self.f("proc/asound/card0/usbid", "2a39:3fd2\n")
-        os.makedirs(os.path.join(self.root, "proc/asound/card1"))
-        self.link(self.pci("0000:00:1f.3", "0x040300"), "sys/class/sound/card1/device")
-        self.f("sys/devices/system/cpu/online", "0-1\n")
+        self.rme_and_pch()
         stub = os.path.join(self.root, "stub")
         home = os.path.join(self.root, "scratch-home")
         os.makedirs(home)
@@ -520,6 +535,373 @@ class UpdateTests(Scratch):
         git("checkout", "-q", "--detach", "HEAD", cwd=wk)
         st = self.m.git_state(wk)
         self.assertEqual((st["branch"], st["upstream"]), (None, None))
+
+
+class FirstRunTests(FixtureTree, Scratch):
+    """first-run on a fixture machine (OMARCHY_STUDIO_SYSROOT), with every audio and device tool stubbed."""
+
+    def setUp(self):
+        super().setUp()
+        self.root = os.path.join(self.tmp, "root")
+        os.makedirs(self.root)
+        self.env["OMARCHY_STUDIO_SYSROOT"] = self.root
+
+    def studio_box(self):
+        self.hybrid_intel()
+        usbdev = os.path.join(self.root, "sys/devices/pci0000:00/0000:00:14.0/usb1/1-2")
+        os.makedirs(os.path.join(usbdev, "1-2:1.0"))
+        write(os.path.join(usbdev, "power", "control"), "auto\n")
+        self.link(os.path.join(usbdev, "1-2:1.0"), "sys/class/sound/card0/device")
+        self.f("proc/cmdline", "BOOT_IMAGE=/vmlinuz root=UUID=00000000 rw quiet\n")
+        self.f("proc/version", "Linux version 7.0.0 (builder@<host>) #1 SMP PREEMPT_DYNAMIC\n")
+        self.f("etc/security/limits.d/99-realtime-privileges.conf", "@realtime - rtprio 98\n@realtime - memlock unlimited\n")
+        os.makedirs(os.path.join(self.root, "etc/systemd/system/multi-user.target.wants"))
+        os.symlink("/usr/lib/systemd/system/tlp.service",
+                   os.path.join(self.root, "etc/systemd/system/multi-user.target.wants/tlp.service"))
+        # pipewire.conf's own VM rule must not count; the user drop-in sets the quantum
+        self.f("usr/share/pipewire/pipewire.conf",
+               "context.properties = {\n    #default.clock.quantum = 1024\n}\ncontext.properties.rules = [\n"
+               "    { matches = [ { cpu.vm.name = !null } ]\n      actions = { update-props = {\n"
+               "          default.clock.min-quantum = 1024\n      } }\n    }\n]\n")
+        write(os.path.join(self.home, ".config/pipewire/pipewire.conf.d/10-q.conf"),
+              "context.properties = {\n    default.clock.quantum = 128\n    default.clock.rate = 96000\n}\n")
+
+    def recs(self, d):
+        return {r["check"]: r for r in d["recommendations"]}
+
+    def test_first_run_no_audio_reads_only_files(self):
+        self.studio_box()
+        before = tree(self.home)
+        for _ in range(2):
+            r = self.cli("first-run", "--no-audio", "--json")
+            self.assertEqual((r.returncode, r.stderr), (0, ""))
+            d = json.loads(r.stdout)
+            self.assertEqual((d["command"], d["no_audio"], d["plays_audio"]), ("first-run", True, False))
+            self.assertEqual(set(d["hardware"]), {"audio", "cpu", "gpu", "notes"})
+            self.assertEqual([g["type"] for g in d["hardware"]["cpu"]["groups"]], ["P-core", "E-core"])
+            self.assertEqual(d["pipewire"], {"source": "config files",
+                                             "config": {"default.clock.quantum": 128, "default.clock.rate": 96000}})
+            rc = self.recs(d)
+            self.assertEqual((rc["frequency governor"]["current"], rc["frequency governor"]["verdict"]), ("performance", "ok"))
+            self.assertEqual(rc["hybrid core layout"]["current"], "P-cores 0-3, E-cores 4-5")
+            self.assertEqual((rc["preemption"]["current"], rc["preemption"]["verdict"]), ("dynamic (boot default)", "consider"))
+            self.assertEqual((rc["threaded interrupts"]["current"], rc["threaded interrupts"]["verdict"]), ("off", "consider"))
+            self.assertEqual(rc["realtime priority limits"]["verdict"], "ok")
+            usb = rc["Acme Studio Iface: USB power"]
+            self.assertEqual((usb["current"], usb["verdict"]), ("power/control=auto", "change"))
+            self.assertEqual((rc["power tuners"]["current"], rc["power tuners"]["verdict"]), ("tlp", "change"))
+            self.assertEqual(rc["NVIDIA proprietary driver"]["verdict"], "consider")
+            self.assertEqual(rc["graph buffer size"]["verdict"], "ok")
+            self.assertIn("quantum 128, rate 96000 (config files)", rc["graph buffer size"]["current"])
+            self.assertEqual(d["next"][0]["command"], "omarchy-audio-audit --first-run")
+            self.assertNotIn("00000000", r.stdout)
+            r = self.cli("first-run", "--no-audio")
+            self.assertEqual((r.returncode, r.stderr), (0, ""))
+            for s in ("Audio interfaces:", "P-core  cpus 0-3", "Baseline (read only, --no-audio",
+                      "CHANGE   USB      Acme Studio Iface: USB power: power/control=auto",
+                      "OK       PipeWire graph buffer size: quantum 128", "Nothing was changed and nothing was played",
+                      "Next:", "omarchy-audio-audit --first-run"):
+                self.assertIn(s, r.stdout, s)
+            self.assertNotIn("00000000", r.stdout)
+        self.assertEqual(tree(self.home), before)   # wrote nothing
+        self.assertEqual(self.guard_calls(allow=("lsusb",)), [])   # not even a passive PipeWire read
+
+    def test_first_run_live_does_one_passive_settings_read(self):
+        self.studio_box()
+        r = self.cli("first-run", "--json")
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        d = json.loads(r.stdout)
+        self.assertFalse(d["no_audio"])
+        # the stub exits 1: unreadable, so the config files decide
+        self.assertEqual((d["pipewire"]["live"], d["pipewire"]["config"]["default.clock.quantum"]), (None, 128))
+        self.assertEqual(self.guard_calls(allow=("lsusb",)), ["pw-metadata -n settings 0"])
+        # a pw-metadata that answers: the live graph wins over the config, a forced quantum over the graph's
+        pwm = os.path.join(self.guard, "pw-metadata")
+        write(pwm, f'#!/bin/sh\necho "pw-metadata $*" >>"{self.called}"\n'
+                   "echo \"update: id:0 key:'clock.quantum' value:'1024' type:''\"\n"
+                   "echo \"update: id:0 key:'clock.rate' value:'48000' type:''\"\n"
+                   "echo \"update: id:0 key:'clock.force-quantum' value:'512' type:''\"\n"
+                   "echo \"update: id:0 key:'clock.force-rate' value:'0' type:''\"\n")
+        r = self.cli("first-run", "--json")
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        d = json.loads(r.stdout)
+        self.assertEqual(d["pipewire"]["live"], {"clock.quantum": "1024", "clock.rate": "48000",
+                                                 "clock.force-quantum": "512", "clock.force-rate": "0"})
+        g = self.recs(d)["graph buffer size"]
+        self.assertEqual((g["current"], g["verdict"]), ("quantum 512, rate 48000 (live settings metadata)", "consider"))
+        r = self.cli("first-run")
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertIn("CONSIDER PipeWire graph buffer size: quantum 512, rate 48000 (live settings metadata)", r.stdout)
+        self.assertEqual(self.guard_calls(allow=("lsusb",)), ["pw-metadata -n settings 0"] * 3)
+        self.assertEqual(tree(self.home), [".config", ".config/pipewire", ".config/pipewire/pipewire.conf.d",
+                                           ".config/pipewire/pipewire.conf.d/10-q.conf"])
+
+    def test_first_run_on_a_machine_where_the_rme_detect_says_absent(self):
+        # REVIEW.md rule 2: the ADI-2 card and its USB power row exist in the fixture, detect says absent
+        # (the guard lsusb exits 1): zero RME lines, same exit as with it present.
+        self.rme_and_pch()
+        usbdev = os.path.join(self.root, "sys/devices/pci0000:00/0000:00:14.0/usb1/1-2")
+        os.makedirs(os.path.join(usbdev, "1-2:1.0"))
+        write(os.path.join(usbdev, "power", "control"), "on\n")
+        self.link(os.path.join(usbdev, "1-2:1.0"), "sys/class/sound/card0/device")
+        stub = os.path.join(self.tmp, "stub")
+        for present in (False, True):
+            if present:
+                write(os.path.join(stub, "lsusb"), "#!/bin/sh\nexit 0\n")
+                os.chmod(os.path.join(stub, "lsusb"), 0o755)
+                self.env["PATH"] = f"{stub}:{self.env['PATH']}"
+            for args in (["first-run", "--no-audio"], ["first-run", "--no-audio", "--json"], ["first-run", "--json"]):
+                r = self.cli(*args)
+                self.assertEqual((r.returncode, r.stderr), (0, ""), (present, args))
+                self.assertNotIn("00000000", r.stdout)
+                for word in ("RME", "ADI-2", "2a39"):
+                    self.assertEqual(word in r.stdout, present, (present, args, word))
+                if "--json" in args:
+                    checks = [x["check"] for x in json.loads(r.stdout)["recommendations"]]
+                    self.assertEqual("RME ADI-2 Pro: USB power" in checks, present, checks)
+        self.assertEqual([c for c in self.guard_calls(allow=("lsusb",))], ["pw-metadata -n settings 0"] * 2)
+
+    def test_conf_clock_skips_rule_blocks_and_later_files_win(self):
+        m = load_cli()
+        a, b = os.path.join(self.tmp, "a.conf"), os.path.join(self.tmp, "b.conf")
+        write(a, 'context.properties = {\n default.clock.quantum = 256\n "default.clock.rate": 44100\n}\n'
+                 "vm.overrides = {\n default.clock.min-quantum = 1024\n}\n default.clock.max-quantum = 2048 # tail\n")
+        write(b, "context.properties = {\n    default.clock.quantum = 64\n    #default.clock.rate = 96000\n}\n")
+        self.assertEqual(m.conf_clock([a, b]), {"default.clock.quantum": 64, "default.clock.rate": 44100,
+                                                "default.clock.max-quantum": 2048})
+
+
+class InstallFirstRunTests(Scratch):
+    """install --first-run and migration state on install, in a scratch HOME."""
+
+    def test_install_first_run_text_and_json(self):
+        r = self.cli("install", "--no-start", "--first-run", "--no-audio", timeout=300)
+        self.assertEqual(r.returncode, 0, r.stdout[-3000:] + r.stderr[-2000:])
+        for s in ("Done.", "first-run hardware report", "CPU:", "Baseline (read only, --no-audio", "Next:"):
+            self.assertIn(s, r.stdout, s)
+        self.assertEqual(self.guard_calls(allow=("lsusb",)), [])
+        r = self.cli("--json", "install", "--first-run", timeout=300)
+        self.assertEqual(r.returncode, 0, r.stdout[-3000:])
+        d = json.loads(r.stdout)
+        self.assertEqual((d["exit"], d["first_run"]["no_audio"], d["first_run"]["plays_audio"]), (0, False, False))
+        self.assertGreater(len(d["first_run"]["recommendations"]), 0)
+        self.assertIn("cpu", d["hardware"])
+        self.assertEqual(d["migrations"], {"fresh_install": False, "marked_applied": [], "error": None})   # 2nd install
+        self.assertEqual(self.guard_calls(allow=("lsusb",)), ["pw-metadata -n settings 0"])
+        r = self.cli("--json", "undo", timeout=300)
+        self.assertEqual(json.loads(r.stdout)["exit"], 0)
+        self.assertEqual(tree(self.home), [])
+
+    def in_process(self, argv, registry):
+        """main(argv) with this test's env and a given migration registry; -> (exit, parsed JSON stdout)."""
+        import contextlib
+        import io
+        from unittest import mock
+        m = load_cli()
+        m.MIGRATIONS = registry
+        buf = io.StringIO()
+        with mock.patch.dict(os.environ, self.env, clear=True), contextlib.redirect_stdout(buf):
+            rc = m.main(argv)
+        return rc, json.loads(buf.getvalue())
+
+    def test_fresh_install_records_bundled_migrations_and_update_is_clean(self):
+        ran = []
+        reg = [{"id": "202612020000-b", "summary": "b", "run": lambda e: ran.append("b") or True},
+               {"id": "202612010000-a", "summary": "a", "run": lambda e: ran.append("a") or True}]
+        mdir = os.path.join(self.home, ".local", "state", "omarchy-studio", "migrations")
+        rc, d = self.in_process(["update", "--json"], reg)
+        self.assertEqual([p["id"] for p in d["migrations"]["pending"]], ["202612010000-a", "202612020000-b"])
+        rc, d = self.in_process(["--json", "install"], reg)
+        self.assertEqual((rc, d["exit"]), (0, 0), d.get("output", "")[-2000:])
+        self.assertEqual(d["migrations"], {"fresh_install": True, "marked_applied": ["202612010000-a", "202612020000-b"],
+                                           "error": None})
+        self.assertEqual(ran, [])   # recorded, never run
+        self.assertEqual(sorted(os.listdir(mdir)), ["202612010000-a", "202612020000-b"])
+        rc, d = self.in_process(["update", "--json"], reg)
+        self.assertEqual((rc, d["migrations"]["applied"], d["migrations"]["pending"]),
+                         (0, ["202612010000-a", "202612020000-b"], []))
+        # a later install with a new migration is not fresh: the new one stays pending for update --apply
+        reg.append({"id": "202612030000-c", "summary": "c", "run": lambda e: ran.append("c") or True})
+        rc, d = self.in_process(["--json", "install"], reg)
+        self.assertEqual((rc, d["migrations"]), (0, {"fresh_install": False, "marked_applied": [], "error": None}))
+        rc, d = self.in_process(["update", "--json"], reg)
+        self.assertEqual([p["id"] for p in d["migrations"]["pending"]], ["202612030000-c"])
+        rc, d = self.in_process(["update", "--apply", "--json"], reg)
+        self.assertEqual((rc, d["applied_now"], d["migrations"]["pending"], ran), (0, ["202612030000-c"], [], ["c"]))
+        # undo keeps the data dir, so a reinstall after undo is not fresh either
+        rc, d = self.in_process(["--json", "undo"], reg)
+        self.assertEqual(rc, 0)
+        reg.append({"id": "202612040000-d", "summary": "d", "run": lambda e: True})
+        rc, d = self.in_process(["--json", "install"], reg)
+        self.assertEqual((rc, d["migrations"]["fresh_install"]), (0, False))
+        self.assertNotIn("202612040000-d", os.listdir(mdir))
+        self.in_process(["--json", "undo"], reg)
+        self.assertEqual(self.guard_calls(allow=("lsusb",)), [])
+
+    def test_fresh_install_that_cannot_record_migrations_fails_and_says_so(self):
+        write(os.path.join(self.home, ".local", "state", "omarchy-studio"), "a file where the state dir should be\n")
+        reg = [{"id": "202612010000-a", "run": lambda e: True}]
+        rc, d = self.in_process(["--json", "install"], reg)
+        self.assertEqual((rc, d["exit"], d["migrations"]["fresh_install"], d["migrations"]["marked_applied"]), (1, 1, True, []))
+        self.assertIn("could not record migration 202612010000-a", d["migrations"]["error"])
+        rc, d = self.in_process(["update", "--json"], reg)
+        self.assertEqual([p["id"] for p in d["migrations"]["pending"]], ["202612010000-a"])
+        self.in_process(["--json", "undo"], reg)
+
+    def test_first_install_that_exits_1_with_the_kit_placed_still_records_migrations(self):
+        # install.sh exits 1 with the manifest written when a required tool is missing. The next run is not
+        # fresh, so the bundled migrations are recorded now; the exit stays 1. No manifest: nothing recorded.
+        kit = os.path.join(self.tmp, "kit")
+        os.makedirs(kit)
+        shutil.copy(CLI, os.path.join(kit, "omarchy-studio"))
+        manifest = os.path.join(self.home, ".local", "share", "audio-doctor", "install-manifest")
+        mdir = os.path.join(self.home, ".local", "state", "omarchy-studio", "migrations")
+        script = os.path.join(kit, "install.sh")
+        reg = [{"id": "202612010000-a", "summary": "a", "run": lambda e: True}]
+        import contextlib
+        import io
+        from importlib.machinery import SourceFileLoader
+        from unittest import mock
+
+        def kit_main(argv):
+            loader = SourceFileLoader("omarchy_studio_kit", os.path.join(kit, "omarchy-studio"))
+            spec = importlib.util.spec_from_loader("omarchy_studio_kit", loader)
+            m = importlib.util.module_from_spec(spec)
+            loader.exec_module(m)
+            m.MIGRATIONS = reg
+            buf = io.StringIO()
+            with mock.patch.dict(os.environ, self.env, clear=True), contextlib.redirect_stdout(buf):
+                rc = m.main(argv)
+            return rc, json.loads(buf.getvalue())
+
+        write(script, "#!/bin/sh\necho 'required tools missing'\nexit 1\n")   # placed nothing
+        os.chmod(script, 0o755)
+        rc, d = kit_main(["--json", "install"])
+        self.assertEqual((rc, d["exit"], d["migrations"]), (1, 1, {"fresh_install": True, "marked_applied": [], "error": None}))
+        self.assertFalse(os.path.lexists(mdir))
+        write(script, f"#!/bin/sh\nmkdir -p '{os.path.dirname(manifest)}'\nprintf 'd\\t/x\\t\\n' >'{manifest}'\n"
+                      "echo 'Install INCOMPLETE: 1 failed'\nexit 1\n")   # placed the kit, a tool missing
+        rc, d = kit_main(["--json", "install"])
+        self.assertEqual((rc, d["exit"]), (1, 1))
+        self.assertEqual(d["migrations"], {"fresh_install": True, "marked_applied": ["202612010000-a"], "error": None})
+        self.assertEqual(os.listdir(mdir), ["202612010000-a"])
+        rc, d = kit_main(["--json", "install"])   # the retry is not fresh and marks nothing new
+        self.assertEqual(d["migrations"]["fresh_install"], False)
+
+    def test_fresh_install_with_no_bundled_migrations_writes_no_state(self):
+        rc, d = self.in_process(["--json", "install"], [])
+        self.assertEqual((rc, d["migrations"]), (0, {"fresh_install": True, "marked_applied": [], "error": None}))
+        self.assertFalse(os.path.lexists(os.path.join(self.home, ".local", "state", "omarchy-studio")))
+        rc, d = self.in_process(["update", "--json"], [])
+        self.assertEqual((rc, d["migrations"]["registered"], d["migrations"]["pending"]), (0, 0, []))
+        self.in_process(["--json", "undo"], [])
+        self.assertEqual(tree(self.home), [])
+
+
+class InstallDepsTests(Scratch):
+    """install --install-deps on a restricted PATH: only python3 plus the tools a case puts there, and logging
+    sudo / pacman stubs. The real sudo and pacman are never reachable."""
+
+    def setUp(self):
+        super().setUp()
+        self.bin = os.path.join(self.tmp, "bin")
+        os.makedirs(self.bin)
+        py = os.path.realpath(shutil.which("python3") or "/usr/bin/python3")
+        os.symlink(py, os.path.join(self.bin, "python3"))
+        self.env["PATH"] = self.bin
+        # a copy of the CLI next to a stub install.sh: a real install needs the whole system PATH
+        self.kit = os.path.join(self.tmp, "kit")
+        os.makedirs(self.kit)
+        shutil.copy(CLI, os.path.join(self.kit, "omarchy-studio"))
+        self.exe = os.path.join(self.kit, "omarchy-studio")
+        self.log = os.path.join(self.tmp, "tools.log")
+        open(self.log, "w").close()
+        self.stub("install.sh", path=os.path.join(self.kit, "install.sh"))
+        self.stub("pacman")
+
+    def stub(self, name, code=0, path=None):
+        path = path or os.path.join(self.bin, name)
+        write(path, f'#!/bin/sh\necho "{name} $*" >>"{self.log}"\nexit {code}\n')
+        os.chmod(path, 0o755)
+
+    def calls(self):
+        with open(self.log) as f:
+            return f.read().splitlines()
+
+    def have(self, *cmds):
+        for c in cmds:
+            self.stub(c)
+
+    def test_req_table_matches_install_sh(self):
+        import re
+        with open(os.path.join(REPO, "install.sh")) as f:
+            src = f.read()
+        body = re.search(r"local req=\(([^)]*)\)", src).group(1)
+        table = [tuple(x.split(":", 1)) for x in body.split()]
+        self.assertEqual(load_cli().REQUIRED_DEPS, table)
+
+    def test_dry_run_prints_one_pacman_command_and_runs_nothing(self):
+        self.stub("sudo")
+        self.have("lsusb", "pactl", "wpctl", "pw-cli")
+        log0 = self.calls()
+        for _ in range(2):
+            r = self.cli("install", "--install-deps", "--dry-run", exe=self.exe)
+            self.assertEqual((r.returncode, r.stderr), (0, ""))
+            lines = r.stdout.splitlines()
+            self.assertEqual(lines, ["Dependencies: missing pw-dump, pw-top, pw-metadata, pw-link, spa-json-dump, pw-cat, "
+                                     "pw-play, pw-record, cyclictest",
+                                     "sudo pacman -S --needed pipewire pipewire-audio rt-tests"])
+            self.assertEqual([ln for ln in lines if ln.startswith("sudo ")], ["sudo pacman -S --needed pipewire pipewire-audio rt-tests"])
+            r = self.cli("--json", "install", "--install-deps", "--dry-run", exe=self.exe)
+            self.assertEqual((r.returncode, r.stderr), (0, ""))
+            d = json.loads(r.stdout)
+            self.assertEqual((d["exit"], d["deps"]["command"], d["deps"]["packages"], d["deps"]["ran"], d["deps"]["dry_run"]),
+                             (0, "sudo pacman -S --needed pipewire pipewire-audio rt-tests",
+                              ["pipewire", "pipewire-audio", "rt-tests"], False, True))
+        self.assertEqual(self.calls(), log0)   # no sudo, no pacman, no install.sh
+        self.assertEqual(tree(self.home), [])
+
+    def test_install_deps_runs_one_sudo_pacman_then_install(self):
+        self.stub("sudo", 0)
+        self.have("lsusb", "pactl", "wpctl", "pw-cli", "pw-dump", "pw-top", "pw-metadata", "pw-link", "spa-json-dump")
+        r = self.cli("install", "--install-deps", "--no-start", exe=self.exe)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("== sudo pacman -S --needed pipewire-audio rt-tests", r.stdout)
+        self.assertEqual(self.calls(), ["sudo pacman -S --needed pipewire-audio rt-tests", "install.sh --no-start"])
+
+    def test_failed_pacman_stops_before_install(self):
+        self.stub("sudo", 1)
+        r = self.cli("install", "--install-deps", "--no-start", exe=self.exe)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("pacman exit 1", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+        sudo = [c for c in self.calls() if c.startswith("sudo ")]
+        self.assertEqual(len(sudo), 1)
+        self.assertTrue(sudo[0].startswith("sudo pacman -S --needed pipewire pipewire-audio wireplumber libpulse usbutils rt-tests"), sudo)
+        self.assertNotIn("install.sh --no-start", self.calls())
+
+    def test_nothing_missing_means_no_sudo(self):
+        self.stub("sudo")
+        self.have(*[c for c, _ in load_cli().REQUIRED_DEPS if c != "python3"])
+        r = self.cli("install", "--install-deps", "--dry-run", exe=self.exe)
+        self.assertEqual((r.returncode, r.stdout), (0, "Dependencies: nothing missing, no packages to install.\n"))
+        r = self.cli("install", "--install-deps", "--no-start", exe=self.exe)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls(), ["install.sh --no-start"])
+
+    def test_no_pacman_is_a_reported_failure_without_sudo(self):
+        os.remove(os.path.join(self.bin, "pacman"))
+        self.stub("sudo")
+        r = self.cli("install", "--install-deps", "--no-start", exe=self.exe)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("pacman not found", r.stderr)
+        self.assertEqual(self.calls(), [])
+
+    def test_plain_install_never_runs_sudo_or_pacman(self):
+        self.stub("sudo")
+        r = self.cli("install", "--no-start", exe=self.exe)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls(), ["install.sh --no-start"])
 
 
 if __name__ == "__main__":
