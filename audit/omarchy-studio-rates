@@ -1,0 +1,901 @@
+#!/usr/bin/env python3
+"""omarchy-studio-rates: PipeWire sample-rate resampling audit and generic drop-in manager.
+
+Subcommands:
+  status             passively read clock.force-rate and clock.allowed-rates via
+                     'pw-metadata -n settings 0', check drop-in state, and warn if
+                     force-rate is forcing resampling. Degrades cleanly when
+                     PipeWire is absent.
+  render             print the generic 10-studio-rates.conf drop-in allowing
+                     44100/48000/88200/96000/176400/192000 Hz without force-rate.
+  apply [--dry-run]  write $XDG_CONFIG_HOME/pipewire/pipewire.conf.d/10-studio-rates.conf
+                     with a backup manifest in $XDG_STATE_HOME/omarchy-studio/.
+  undo [--dry-run]   restore or remove 10-studio-rates.conf from the backup manifest.
+
+Hard safety guarantees:
+- NEVER restarts, stops, or kills pipewire or pipewire-pulse.
+- NEVER writes PipeWire metadata, raises volumes, plays audio, or touches any hardware device.
+- New drop-ins take effect at the next PipeWire start (login or reboot).
+- Uses only $XDG_CONFIG_HOME and $XDG_STATE_HOME (defaulting under $HOME).
+"""
+import datetime
+import hashlib
+import json
+import os
+import re
+import subprocess as sp
+import sys
+import tempfile
+
+PROG = "omarchy-studio-rates"
+SCHEMA = "omarchy-studio.rates.v1"
+MANIFEST_SCHEMA = 1
+
+DROPIN_NAME = "10-studio-rates.conf"
+MANIFEST_NAME = "rates-manifest.json"
+BACKUP_NAME = "rates-backup-10-studio-rates.conf"
+
+DEFAULT_RATE = 48000
+STUDIO_RATES = (44100, 48000, 88200, 96000, 176400, 192000)
+DEFAULT_MIN_QUANTUM = 32
+DEFAULT_MAX_QUANTUM = 2048
+
+RESTART_NOTE = (
+    "PipeWire was not restarted. The drop-in change takes effect at the next "
+    "PipeWire start (next login or reboot)."
+)
+
+USAGE = f"""usage: {PROG} [--json] COMMAND [options]
+
+Commands:
+  status             passively read clock.force-rate and clock.allowed-rates via
+                     'pw-metadata -n settings 0' (read-only), warn if force-rate
+                     is forcing resampling, and report drop-in state
+  render             print the generic {DROPIN_NAME} PipeWire drop-in
+                     (44100/48000/88200/96000/176400/192000 Hz, no force-rate)
+  apply [--dry-run]  write $XDG_CONFIG_HOME/pipewire/pipewire.conf.d/{DROPIN_NAME}
+                     with a backup manifest; never restarts PipeWire
+  undo [--dry-run]   restore or remove {DROPIN_NAME} using the backup manifest;
+                     never restarts PipeWire
+
+Options:
+  --json             strict RFC 8259 JSON output (any position)
+  --dry-run          preview apply or undo without modifying any files
+  -h, --help         print this usage and exit 0 (any position)
+
+Exit: 0 ok, 1 error, 2 bad usage (nothing was run).
+"""
+
+COMMANDS = {
+    "status": set(),
+    "render": set(),
+    "apply": {"--dry-run"},
+    "undo": {"--dry-run"},
+}
+
+
+class UsageError(Exception):
+    pass
+
+
+def parse_args(argv):
+    """-> (cmd, opts_set, json_flag, help_flag). Raises UsageError on bad CLI."""
+    js = False
+    hp = False
+    cmd = None
+    opts = set()
+    for arg in argv:
+        if arg == "--json":
+            js = True
+        elif arg in ("-h", "--help"):
+            hp = True
+        elif cmd is None and not arg.startswith("-"):
+            if arg not in COMMANDS:
+                raise UsageError(f"unknown command: {arg}")
+            cmd = arg
+        elif cmd is not None and arg in COMMANDS[cmd]:
+            opts.add(arg)
+        elif cmd is None:
+            raise UsageError(f"unknown option: {arg}")
+        else:
+            raise UsageError(f"unknown argument for {cmd}: {arg}")
+    if not hp and cmd is None:
+        raise UsageError("missing command (expected: status, render, apply, undo)")
+    return cmd, opts, js, hp
+
+
+def resolve_paths(env=None):
+    """Resolve drop-in, state dir, manifest, and backup paths from XDG/HOME."""
+    env = os.environ if env is None else env
+    home = env.get("HOME") or os.path.expanduser("~")
+    xdg_config = env.get("XDG_CONFIG_HOME") or os.path.join(home, ".config")
+    xdg_state = env.get("XDG_STATE_HOME") or os.path.join(home, ".local", "state")
+    dropin_dir = os.path.join(xdg_config, "pipewire", "pipewire.conf.d")
+    state_dir = os.path.join(xdg_state, "omarchy-studio")
+    return {
+        "home": home,
+        "xdg_config": xdg_config,
+        "xdg_state": xdg_state,
+        "dropin_dir": dropin_dir,
+        "dropin": os.path.join(dropin_dir, DROPIN_NAME),
+        "state_dir": state_dir,
+        "manifest": os.path.join(state_dir, MANIFEST_NAME),
+        "backup": os.path.join(state_dir, BACKUP_NAME),
+    }
+
+
+def tilde(path, home=None):
+    """Replace the user's home prefix with '~' so private paths never leak."""
+    h = home if home is not None else (os.environ.get("HOME") or "")
+    if not isinstance(path, str) or not h or h == "/":
+        return path
+    return re.sub(re.escape(h.rstrip("/")) + r"(?=/|$|[^\w.-])", "~", path)
+
+
+def sha256_bytes(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def render_dropin():
+    """Return the generic PipeWire studio-rates drop-in content."""
+    rates_str = " ".join(str(r) for r in STUDIO_RATES)
+    return (
+        "# omarchy-studio: allow the common studio rates (44.1 to 192 kHz).\n"
+        "# The graph switches to a stream's rate when the driver is idle or every\n"
+        "# follower agrees; otherwise it resamples to the current rate.\n"
+        "# Generic drop-in: no device names, no force-rate.\n"
+        "context.properties = {\n"
+        f"    default.clock.rate          = {DEFAULT_RATE}\n"
+        f"    default.clock.allowed-rates = [ {rates_str} ]\n"
+        f"    default.clock.min-quantum   = {DEFAULT_MIN_QUANTUM}\n"
+        f"    default.clock.max-quantum   = {DEFAULT_MAX_QUANTUM}\n"
+        "}\n"
+    )
+
+
+def _int_or_none(value):
+    if value is None:
+        return None
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def parse_settings_metadata(text):
+    """Parse 'pw-metadata -n settings 0' output into a {key: value} dict."""
+    if not text:
+        return {}
+    return {
+        m.group(1): m.group(2)
+        for m in re.finditer(r"key:'([^']+)'\s+value:'([^']*)'", text)
+    }
+
+
+def parse_allowed_rates(raw):
+    """Parse PipeWire clock.allowed-rates string (e.g. '[ 44100, 48000 ]') into sorted unique ints."""
+    if not raw:
+        return None
+    vals = [int(x) for x in re.findall(r"\d+", str(raw)) if int(x) > 0]
+    if not vals:
+        return None
+    return vals
+
+
+def read_pipewire_settings(timeout=5, env=None):
+    """Passive read of PipeWire settings metadata via 'pw-metadata -n settings 0'.
+
+    Returns (available: bool, meta: dict, error: str | None).
+    Never passes a key or value, so it never mutates PipeWire metadata.
+    """
+    try:
+        proc = sp.run(
+            ["pw-metadata", "-n", "settings", "0"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=env,
+        )
+    except FileNotFoundError:
+        return False, {}, "pw-metadata not found"
+    except sp.TimeoutExpired:
+        return False, {}, "pw-metadata timed out"
+    except OSError as exc:
+        return False, {}, f"pw-metadata failed: {exc.strerror or exc}"
+
+    if proc.returncode != 0:
+        err_line = (proc.stderr or "").strip().splitlines()
+        detail = err_line[0] if err_line else f"exit {proc.returncode}"
+        return False, {}, f"pw-metadata unavailable ({detail})"
+
+    meta = parse_settings_metadata(proc.stdout)
+    if not meta:
+        return False, {}, "pw-metadata returned no settings"
+    return True, meta, None
+
+
+def clock_from_metadata(meta):
+    """Build null-safe clock dict from parsed pw-metadata settings."""
+    meta = meta or {}
+    return {
+        "rate": _int_or_none(meta.get("clock.rate")),
+        "force_rate": _int_or_none(meta.get("clock.force-rate")),
+        "allowed_rates": parse_allowed_rates(meta.get("clock.allowed-rates")),
+        "quantum": _int_or_none(meta.get("clock.quantum")),
+        "min_quantum": _int_or_none(meta.get("clock.min-quantum")),
+        "max_quantum": _int_or_none(meta.get("clock.max-quantum")),
+        "force_quantum": _int_or_none(meta.get("clock.force-quantum")),
+    }
+
+
+def _atomic_write_bytes(path, data):
+    """Atomically write bytes to path using a temp file in the same directory."""
+    parent = os.path.dirname(path)
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".rates-tmp-", dir=parent)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _read_bytes(path):
+    with open(path, "rb") as fh:
+        return fh.read()
+
+
+def _utc_now():
+    return datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat()
+
+
+def emit_json(payload):
+    print(json.dumps(payload, indent=2, allow_nan=False))
+
+
+# ------------------------------------------------------------------ subcommands
+
+def cmd_status(js, env=None):
+    paths = resolve_paths(env)
+    home = paths["home"]
+    available, meta, pw_error = read_pipewire_settings(env=env)
+    clock = clock_from_metadata(meta) if available else clock_from_metadata({})
+
+    force_rate = clock["force_rate"]
+    allowed_rates = clock["allowed_rates"]
+
+    if force_rate is None:
+        forced_resampling = None
+    else:
+        forced_resampling = force_rate > 0
+
+    if allowed_rates is None:
+        missing_studio_rates = None
+    else:
+        allowed_set = set(allowed_rates)
+        missing_studio_rates = [r for r in STUDIO_RATES if r not in allowed_set]
+
+    warnings = []
+    if not available:
+        warnings.append(f"PipeWire settings unavailable ({pw_error}); showing drop-in state only")
+    if forced_resampling is True:
+        warnings.append(
+            f"clock.force-rate is pinned to {force_rate} Hz: PipeWire is forcing resampling "
+            "for streams at other rates"
+        )
+    if missing_studio_rates:
+        missing_str = ", ".join(str(r) for r in missing_studio_rates)
+        warnings.append(f"clock.allowed-rates is missing studio rates: {missing_str} Hz")
+
+    dropin_exists = os.path.isfile(paths["dropin"])
+    matches_template = False
+    if dropin_exists:
+        try:
+            matches_template = _read_bytes(paths["dropin"]) == render_dropin().encode("utf-8")
+        except OSError:
+            matches_template = False
+
+    manifest_exists = os.path.isfile(paths["manifest"])
+
+    payload = {
+        "schema": SCHEMA,
+        "command": "status",
+        "pipewire_available": available,
+        "pipewire_error": pw_error,
+        "clock": clock,
+        "forced_resampling": forced_resampling,
+        "studio_rates": list(STUDIO_RATES),
+        "missing_studio_rates": missing_studio_rates,
+        "warnings": warnings,
+        "dropin": {
+            "path": tilde(paths["dropin"], home),
+            "exists": dropin_exists,
+            "matches_template": matches_template,
+        },
+        "manifest": {
+            "path": tilde(paths["manifest"], home),
+            "exists": manifest_exists,
+        },
+    }
+
+    if js:
+        emit_json(payload)
+        return 0
+
+    if available:
+        rate_s = f"{clock['rate']} Hz" if clock["rate"] is not None else "n/a"
+        fr_s = f"{force_rate} Hz" if force_rate is not None else "n/a"
+        ar_s = (
+            ", ".join(str(r) for r in allowed_rates) + " Hz"
+            if allowed_rates
+            else "n/a"
+        )
+        q_s = str(clock["quantum"]) if clock["quantum"] is not None else "n/a"
+        minq_s = str(clock["min_quantum"]) if clock["min_quantum"] is not None else "n/a"
+        maxq_s = str(clock["max_quantum"]) if clock["max_quantum"] is not None else "n/a"
+        fq_s = str(clock["force_quantum"]) if clock["force_quantum"] is not None else "n/a"
+        print("PipeWire settings: available")
+        print(f"  clock.rate:          {rate_s}")
+        print(f"  clock.force-rate:    {fr_s}")
+        print(f"  clock.allowed-rates: {ar_s}")
+        print(f"  clock.quantum:       {q_s} (min {minq_s}, max {maxq_s}, force {fq_s})")
+    else:
+        print(f"PipeWire settings: unavailable ({pw_error})")
+
+    if forced_resampling is True:
+        print(f"WARN: forced resampling active (clock.force-rate = {force_rate} Hz)")
+    elif forced_resampling is False:
+        print("Resampling check: OK (clock.force-rate = 0, not forcing a fixed rate)")
+    else:
+        print("Resampling check: unknown (PipeWire settings unavailable)")
+
+    if missing_studio_rates:
+        print("WARN: missing studio rates: " + ", ".join(str(r) for r in missing_studio_rates) + " Hz")
+
+    dropin_state = "installed (matches template)" if matches_template else ("present (custom)" if dropin_exists else "absent")
+    print(f"Drop-in:  {payload['dropin']['path']} [{dropin_state}]")
+    print(f"Manifest: {payload['manifest']['path']} [{'present' if manifest_exists else 'absent'}]")
+    return 0
+
+
+def cmd_render(js, env=None):
+    paths = resolve_paths(env)
+    home = paths["home"]
+    content = render_dropin()
+    if js:
+        emit_json({
+            "schema": SCHEMA,
+            "command": "render",
+            "filename": DROPIN_NAME,
+            "target_path": tilde(paths["dropin"], home),
+            "default_rate": DEFAULT_RATE,
+            "allowed_rates": list(STUDIO_RATES),
+            "min_quantum": DEFAULT_MIN_QUANTUM,
+            "max_quantum": DEFAULT_MAX_QUANTUM,
+            "force_rate": None,
+            "content": content,
+        })
+        return 0
+    sys.stdout.write(content)
+    return 0
+
+
+def cmd_apply(dry_run, js, env=None):
+    paths = resolve_paths(env)
+    home = paths["home"]
+    dropin_path = paths["dropin"]
+    manifest_path = paths["manifest"]
+    backup_path = paths["backup"]
+
+    content_bytes = render_dropin().encode("utf-8")
+    applied_sha = sha256_bytes(content_bytes)
+
+    manifest_exists = os.path.isfile(manifest_path)
+    existing_manifest = None
+    if manifest_exists:
+        try:
+            with open(manifest_path, "r", encoding="utf-8") as fh:
+                existing_manifest = json.load(fh)
+            if not isinstance(existing_manifest, dict):
+                raise ValueError("manifest root is not an object")
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            msg = f"cannot read existing manifest {tilde(manifest_path, home)}: {exc}"
+            if js:
+                emit_json({
+                    "schema": SCHEMA,
+                    "command": "apply",
+                    "ok": False,
+                    "dry_run": dry_run,
+                    "error": msg,
+                    "restarted_pipewire": False,
+                })
+            else:
+                print(f"error: {msg}", file=sys.stderr)
+            return 1
+
+    dropin_exists = os.path.isfile(dropin_path)
+    existing_bytes = None
+    if dropin_exists:
+        try:
+            existing_bytes = _read_bytes(dropin_path)
+        except OSError as exc:
+            msg = f"cannot read existing drop-in {tilde(dropin_path, home)}: {exc}"
+            if js:
+                emit_json({
+                    "schema": SCHEMA,
+                    "command": "apply",
+                    "ok": False,
+                    "dry_run": dry_run,
+                    "error": msg,
+                    "restarted_pipewire": False,
+                })
+            else:
+                print(f"error: {msg}", file=sys.stderr)
+            return 1
+
+    if existing_bytes == content_bytes and manifest_exists:
+        action = "unchanged"
+    elif dropin_exists:
+        action = "overwrite"
+    else:
+        action = "create"
+
+    will_backup = (not manifest_exists) and dropin_exists
+
+    if dry_run:
+        payload = {
+            "schema": SCHEMA,
+            "command": "apply",
+            "ok": True,
+            "dry_run": True,
+            "action": action,
+            "changed": False,
+            "would_backup": will_backup,
+            "target_path": tilde(dropin_path, home),
+            "manifest_path": tilde(manifest_path, home),
+            "applied_sha256": applied_sha,
+            "restarted_pipewire": False,
+            "note": RESTART_NOTE,
+        }
+        if js:
+            emit_json(payload)
+        else:
+            print(f"[dry-run] would {action} {payload['target_path']}")
+            if will_backup:
+                print(f"[dry-run] would back up existing drop-in to {tilde(backup_path, home)}")
+            print(f"[dry-run] manifest: {payload['manifest_path']}")
+            print(RESTART_NOTE)
+        return 0
+
+    now = _utc_now()
+    if existing_manifest is not None:
+        manifest_data = dict(existing_manifest)
+        manifest_data["schema"] = MANIFEST_SCHEMA
+        manifest_data["dropin_name"] = DROPIN_NAME
+        manifest_data["applied_sha256"] = applied_sha
+        manifest_data["updated_at"] = now
+    else:
+        if will_backup:
+            try:
+                _atomic_write_bytes(backup_path, existing_bytes)
+            except OSError as exc:
+                msg = f"failed to write backup {tilde(backup_path, home)}: {exc}"
+                if js:
+                    emit_json({
+                        "schema": SCHEMA,
+                        "command": "apply",
+                        "ok": False,
+                        "dry_run": False,
+                        "error": msg,
+                        "restarted_pipewire": False,
+                    })
+                else:
+                    print(f"error: {msg}", file=sys.stderr)
+                return 1
+            manifest_data = {
+                "schema": MANIFEST_SCHEMA,
+                "created_at": now,
+                "updated_at": now,
+                "dropin_name": DROPIN_NAME,
+                "existed_before": True,
+                "backup_file": BACKUP_NAME,
+                "backup_sha256": sha256_bytes(existing_bytes),
+                "applied_sha256": applied_sha,
+            }
+        else:
+            manifest_data = {
+                "schema": MANIFEST_SCHEMA,
+                "created_at": now,
+                "updated_at": now,
+                "dropin_name": DROPIN_NAME,
+                "existed_before": False,
+                "backup_file": None,
+                "backup_sha256": None,
+                "applied_sha256": applied_sha,
+            }
+
+    # Write manifest BEFORE modifying the drop-in (safe rollback state first).
+    try:
+        manifest_bytes = (json.dumps(manifest_data, indent=2, allow_nan=False) + "\n").encode("utf-8")
+        _atomic_write_bytes(manifest_path, manifest_bytes)
+    except OSError as exc:
+        msg = f"failed to write manifest {tilde(manifest_path, home)}: {exc}"
+        if js:
+            emit_json({
+                "schema": SCHEMA,
+                "command": "apply",
+                "ok": False,
+                "dry_run": False,
+                "error": msg,
+                "restarted_pipewire": False,
+            })
+        else:
+            print(f"error: {msg}", file=sys.stderr)
+        return 1
+
+    if action != "unchanged":
+        try:
+            _atomic_write_bytes(dropin_path, content_bytes)
+        except OSError as exc:
+            msg = (
+                f"failed to write drop-in {tilde(dropin_path, home)}: {exc} "
+                f"(manifest kept at {tilde(manifest_path, home)} for undo/retry)"
+            )
+            if js:
+                emit_json({
+                    "schema": SCHEMA,
+                    "command": "apply",
+                    "ok": False,
+                    "dry_run": False,
+                    "error": msg,
+                    "manifest_path": tilde(manifest_path, home),
+                    "restarted_pipewire": False,
+                })
+            else:
+                print(f"error: {msg}", file=sys.stderr)
+            return 1
+
+    payload = {
+        "schema": SCHEMA,
+        "command": "apply",
+        "ok": True,
+        "dry_run": False,
+        "action": action,
+        "changed": action != "unchanged",
+        "backed_up": bool(manifest_data.get("existed_before")),
+        "target_path": tilde(dropin_path, home),
+        "manifest_path": tilde(manifest_path, home),
+        "applied_sha256": applied_sha,
+        "restarted_pipewire": False,
+        "note": RESTART_NOTE,
+    }
+    if js:
+        emit_json(payload)
+    else:
+        if action == "unchanged":
+            print(f"Unchanged: {payload['target_path']} already matches template")
+        else:
+            print(f"Applied ({action}): {payload['target_path']}")
+        if will_backup:
+            print(f"Backed up previous file to: {tilde(backup_path, home)}")
+        print(f"Manifest: {payload['manifest_path']}")
+        print(RESTART_NOTE)
+    return 0
+
+
+def cmd_undo(dry_run, js, env=None):
+    paths = resolve_paths(env)
+    home = paths["home"]
+    dropin_path = paths["dropin"]
+    manifest_path = paths["manifest"]
+    state_dir = paths["state_dir"]
+
+    if not os.path.isfile(manifest_path):
+        payload = {
+            "schema": SCHEMA,
+            "command": "undo",
+            "ok": True,
+            "dry_run": dry_run,
+            "action": "noop",
+            "changed": False,
+            "target_path": tilde(dropin_path, home),
+            "manifest_path": tilde(manifest_path, home),
+            "restarted_pipewire": False,
+            "note": "No rates manifest found; nothing to undo.",
+        }
+        if js:
+            emit_json(payload)
+        else:
+            print("Nothing to undo: no rates manifest found.")
+        return 0
+
+    try:
+        with open(manifest_path, "r", encoding="utf-8") as fh:
+            manifest = json.load(fh)
+        if not isinstance(manifest, dict):
+            raise ValueError("manifest root is not an object")
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        msg = f"cannot read manifest {tilde(manifest_path, home)}: {exc} (manifest left in place)"
+        if js:
+            emit_json({
+                "schema": SCHEMA,
+                "command": "undo",
+                "ok": False,
+                "dry_run": dry_run,
+                "error": msg,
+                "restarted_pipewire": False,
+            })
+        else:
+            print(f"error: {msg}", file=sys.stderr)
+        return 1
+
+    existed_before = bool(manifest.get("existed_before"))
+    backup_file = manifest.get("backup_file")
+    backup_sha = manifest.get("backup_sha256")
+
+    if existed_before:
+        if not isinstance(backup_file, str) or not backup_file or os.path.sep in backup_file:
+            msg = f"manifest has invalid backup_file; manifest left at {tilde(manifest_path, home)}"
+            if js:
+                emit_json({
+                    "schema": SCHEMA,
+                    "command": "undo",
+                    "ok": False,
+                    "dry_run": dry_run,
+                    "error": msg,
+                    "restarted_pipewire": False,
+                })
+            else:
+                print(f"error: {msg}", file=sys.stderr)
+            return 1
+
+        backup_path = os.path.join(state_dir, backup_file)
+        if not os.path.isfile(backup_path):
+            msg = f"backup file missing at {tilde(backup_path, home)}; manifest left at {tilde(manifest_path, home)}"
+            if js:
+                emit_json({
+                    "schema": SCHEMA,
+                    "command": "undo",
+                    "ok": False,
+                    "dry_run": dry_run,
+                    "error": msg,
+                    "restarted_pipewire": False,
+                })
+            else:
+                print(f"error: {msg}", file=sys.stderr)
+            return 1
+
+        try:
+            backup_bytes = _read_bytes(backup_path)
+        except OSError as exc:
+            msg = f"cannot read backup {tilde(backup_path, home)}: {exc} (manifest left in place)"
+            if js:
+                emit_json({
+                    "schema": SCHEMA,
+                    "command": "undo",
+                    "ok": False,
+                    "dry_run": dry_run,
+                    "error": msg,
+                    "restarted_pipewire": False,
+                })
+            else:
+                print(f"error: {msg}", file=sys.stderr)
+            return 1
+
+        if backup_sha and sha256_bytes(backup_bytes) != backup_sha:
+            msg = (
+                f"backup checksum mismatch at {tilde(backup_path, home)}; "
+                f"refusing to overwrite {tilde(dropin_path, home)} (manifest left in place)"
+            )
+            if js:
+                emit_json({
+                    "schema": SCHEMA,
+                    "command": "undo",
+                    "ok": False,
+                    "dry_run": dry_run,
+                    "error": msg,
+                    "restarted_pipewire": False,
+                })
+            else:
+                print(f"error: {msg}", file=sys.stderr)
+            return 1
+
+        if dry_run:
+            payload = {
+                "schema": SCHEMA,
+                "command": "undo",
+                "ok": True,
+                "dry_run": True,
+                "action": "restore",
+                "changed": False,
+                "target_path": tilde(dropin_path, home),
+                "manifest_path": tilde(manifest_path, home),
+                "backup_path": tilde(backup_path, home),
+                "restarted_pipewire": False,
+                "note": RESTART_NOTE,
+            }
+            if js:
+                emit_json(payload)
+            else:
+                print(f"[dry-run] would restore {payload['target_path']} from {payload['backup_path']}")
+                print(f"[dry-run] would remove backup and manifest {payload['manifest_path']}")
+                print(RESTART_NOTE)
+            return 0
+
+        try:
+            _atomic_write_bytes(dropin_path, backup_bytes)
+        except OSError as exc:
+            msg = (
+                f"failed to restore {tilde(dropin_path, home)}: {exc} "
+                f"(backup and manifest kept at {tilde(manifest_path, home)} for retry)"
+            )
+            if js:
+                emit_json({
+                    "schema": SCHEMA,
+                    "command": "undo",
+                    "ok": False,
+                    "dry_run": False,
+                    "error": msg,
+                    "restarted_pipewire": False,
+                })
+            else:
+                print(f"error: {msg}", file=sys.stderr)
+            return 1
+
+        try:
+            os.unlink(backup_path)
+            os.unlink(manifest_path)
+        except OSError as exc:
+            msg = f"restored drop-in, but failed to remove state file: {exc}"
+            if js:
+                emit_json({
+                    "schema": SCHEMA,
+                    "command": "undo",
+                    "ok": False,
+                    "dry_run": False,
+                    "error": msg,
+                    "restarted_pipewire": False,
+                })
+            else:
+                print(f"error: {msg}", file=sys.stderr)
+            return 1
+
+        payload = {
+            "schema": SCHEMA,
+            "command": "undo",
+            "ok": True,
+            "dry_run": False,
+            "action": "restore",
+            "changed": True,
+            "target_path": tilde(dropin_path, home),
+            "manifest_path": tilde(manifest_path, home),
+            "restarted_pipewire": False,
+            "note": RESTART_NOTE,
+        }
+        if js:
+            emit_json(payload)
+        else:
+            print(f"Restored: {payload['target_path']} from backup")
+            print(RESTART_NOTE)
+        return 0
+
+    # existed_before is False: remove the drop-in, then remove the manifest.
+    dropin_exists = os.path.lexists(dropin_path)
+    if dry_run:
+        payload = {
+            "schema": SCHEMA,
+            "command": "undo",
+            "ok": True,
+            "dry_run": True,
+            "action": "remove" if dropin_exists else "cleanup-manifest",
+            "changed": False,
+            "target_path": tilde(dropin_path, home),
+            "manifest_path": tilde(manifest_path, home),
+            "restarted_pipewire": False,
+            "note": RESTART_NOTE,
+        }
+        if js:
+            emit_json(payload)
+        else:
+            if dropin_exists:
+                print(f"[dry-run] would remove {payload['target_path']}")
+            else:
+                print(f"[dry-run] drop-in already absent: {payload['target_path']}")
+            print(f"[dry-run] would remove manifest {payload['manifest_path']}")
+            print(RESTART_NOTE)
+        return 0
+
+    if dropin_exists:
+        try:
+            os.unlink(dropin_path)
+        except OSError as exc:
+            msg = (
+                f"failed to remove {tilde(dropin_path, home)}: {exc} "
+                f"(manifest kept at {tilde(manifest_path, home)} for retry)"
+            )
+            if js:
+                emit_json({
+                    "schema": SCHEMA,
+                    "command": "undo",
+                    "ok": False,
+                    "dry_run": False,
+                    "error": msg,
+                    "restarted_pipewire": False,
+                })
+            else:
+                print(f"error: {msg}", file=sys.stderr)
+            return 1
+
+    try:
+        os.unlink(manifest_path)
+    except OSError as exc:
+        msg = f"removed drop-in, but failed to remove manifest {tilde(manifest_path, home)}: {exc}"
+        if js:
+            emit_json({
+                "schema": SCHEMA,
+                "command": "undo",
+                "ok": False,
+                "dry_run": False,
+                "error": msg,
+                "restarted_pipewire": False,
+            })
+        else:
+            print(f"error: {msg}", file=sys.stderr)
+        return 1
+
+    payload = {
+        "schema": SCHEMA,
+        "command": "undo",
+        "ok": True,
+        "dry_run": False,
+        "action": "remove" if dropin_exists else "cleanup-manifest",
+        "changed": dropin_exists,
+        "target_path": tilde(dropin_path, home),
+        "manifest_path": tilde(manifest_path, home),
+        "restarted_pipewire": False,
+        "note": RESTART_NOTE,
+    }
+    if js:
+        emit_json(payload)
+    else:
+        if dropin_exists:
+            print(f"Removed: {payload['target_path']}")
+        else:
+            print(f"Cleaned up manifest (drop-in was already absent): {payload['target_path']}")
+        print(RESTART_NOTE)
+    return 0
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    try:
+        cmd, opts, js, hp = parse_args(argv)
+    except UsageError as exc:
+        print(f"{PROG}: {exc}", file=sys.stderr)
+        print(f"try '{PROG} --help'", file=sys.stderr)
+        return 2
+
+    if hp:
+        sys.stdout.write(USAGE)
+        return 0
+
+    if cmd == "status":
+        return cmd_status(js)
+    if cmd == "render":
+        return cmd_render(js)
+    if cmd == "apply":
+        return cmd_apply("--dry-run" in opts, js)
+    if cmd == "undo":
+        return cmd_undo("--dry-run" in opts, js)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
