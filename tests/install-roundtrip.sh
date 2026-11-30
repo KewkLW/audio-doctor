@@ -26,7 +26,7 @@
 set -u
 REPO=$(cd "$(dirname "$(realpath "$0")")/.." && pwd)
 CYCLES=${1:-2}
-KIT=(audio-doctor config-audit whatis omarchy-audio-audit omarchy-audio-watch footprint pw-err-watch omarchy-studio)
+KIT=(audio-doctor config-audit whatis omarchy-audio-audit omarchy-audio-watch footprint pw-err-watch plugin-inventory omarchy-studio)
 UNIT=omarchy-audio-watch.service
 FAIL=0
 ok()  { echo "  ok    $*"; }
@@ -117,6 +117,7 @@ for c in $(seq 1 "$CYCLES"); do
   run omarchy-audio-watch 'report|run'
   run footprint 'compare'
   run pw-err-watch 'usage: pw-err-watch' --help
+  run plugin-inventory 'usage: plugin-inventory' --help
   run omarchy-studio 'usage: omarchy-studio' --help
   run omarchy-studio 'Installed: yes' status
   run config-audit 'config audit: [0-9]+ drop-ins read'
@@ -145,14 +146,14 @@ for c in $(seq 1 "$CYCLES"); do
   so=$("${ES[@]}" timeout 20 "$H/.local/bin/omarchy-audio-audit" --no-such-flag 2>/dev/null)
   [ $r = 2 ] && [ -z "$so" ] && echo "$o" | grep -q 'unknown argument: --no-such-flag' && echo "$o" | grep -q '^usage: omarchy-audio-audit' \
     && ok "omarchy-audio-audit --no-such-flag -> exit 2, usage on stderr, nothing on stdout" || bad "omarchy-audio-audit --no-such-flag -> exit $r"
-  for cmd in pw-err-watch omarchy-studio; do
+  for cmd in pw-err-watch plugin-inventory omarchy-studio; do
     o=$("${ES[@]}" timeout 20 "$H/.local/bin/$cmd" --no-such-flag 2>&1 >/dev/null); r=$?
     so=$("${ES[@]}" timeout 20 "$H/.local/bin/$cmd" --no-such-flag 2>/dev/null)
     [ $r = 2 ] && [ -z "$so" ] && echo "$o" | grep -q "^usage: $cmd" \
       && ok "$cmd --no-such-flag -> exit 2, usage on stderr, nothing on stdout" || bad "$cmd --no-such-flag -> exit $r"
   done
-  [ ! -s "$S/stub/called" ] && ok "omarchy-audio-audit / pw-err-watch / omarchy-studio --help / bad flag ran no pw-cat, pw-play, pw-metadata, sudo or stress-ng" \
-    || bad "omarchy-audio-audit / pw-err-watch / omarchy-studio --help / bad flag executed: $(cat "$S/stub/called")"
+  [ ! -s "$S/stub/called" ] && ok "omarchy-audio-audit / pw-err-watch / plugin-inventory / omarchy-studio --help / bad flag ran no pw-cat, pw-play, pw-metadata, sudo or stress-ng" \
+    || bad "omarchy-audio-audit / pw-err-watch / plugin-inventory / omarchy-studio --help / bad flag executed: $(cat "$S/stub/called")"
   [ ! -e "$AS" ] && ok "omarchy-audio-audit --help / bad flag left no audit state dir" || bad "omarchy-audio-audit --help / bad flag created $AS"
 
   # Bytecode next to the commands must all come from install.sh (it is in the manifest).
@@ -200,12 +201,16 @@ M=$H/.local/share/audio-doctor/install-manifest
 [ -L "$H/.local/bin/pw-err-watch" ] && [ "$(readlink "$H/.local/bin/pw-err-watch")" = "$REPO/audit/pw-err-watch" ] \
   && grep -qF "$(printf 'l\t%s\t%s' "$H/.local/bin/pw-err-watch" "$REPO/audit/pw-err-watch")" "$M" \
   && ok "pw-err-watch symlink placed and recorded in manifest" || bad "pw-err-watch symlink missing or not in manifest"
+[ -L "$H/.local/bin/plugin-inventory" ] && [ "$(readlink "$H/.local/bin/plugin-inventory")" = "$REPO/audit/plugin-inventory" ] \
+  && grep -qF "$(printf 'l\t%s\t%s' "$H/.local/bin/plugin-inventory" "$REPO/audit/plugin-inventory")" "$M" \
+  && ok "plugin-inventory symlink placed and recorded in manifest" || bad "plugin-inventory symlink missing or not in manifest"
 [ -L "$H/.local/bin/omarchy-studio" ] && [ "$(readlink "$H/.local/bin/omarchy-studio")" = "$REPO/omarchy-studio" ] \
   && grep -qF "$(printf 'l\t%s\t%s' "$H/.local/bin/omarchy-studio" "$REPO/omarchy-studio")" "$M" \
   && ok "omarchy-studio symlink placed and recorded in manifest" || bad "omarchy-studio symlink missing or not in manifest"
 "${E[@]}" timeout 20 "$H/.local/bin/pw-err-watch" --help >/dev/null 2>&1 \
+  && "${E[@]}" timeout 20 "$H/.local/bin/plugin-inventory" --help >/dev/null 2>&1 \
   && "${E[@]}" timeout 20 "$H/.local/bin/omarchy-studio" --help >/dev/null 2>&1 \
-  && ok "linked pw-err-watch and omarchy-studio --help exit 0" || bad "linked --help failed"
+  && ok "linked pw-err-watch, plugin-inventory and omarchy-studio --help exit 0" || bad "linked --help failed"
 out=$("${E[@]}" "$REPO/uninstall.sh" 2>&1); rc=$?
 [ $rc = 0 ] && [ -z "$(find "$H" -mindepth 1)" ] \
   && ok "uninstall after --link leaves zero leftovers" || { bad "uninstall after --link: exit $rc"; find "$H" -mindepth 1; }

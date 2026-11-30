@@ -9,7 +9,7 @@ usage() {
 install.sh [options]
 
 Installs into the current user's home (honours HOME, XDG_CONFIG_HOME, XDG_DATA_HOME):
-  commands   ~/.local/bin/{audio-doctor,config-audit,whatis,omarchy-audio-audit,omarchy-audio-watch,footprint,pw-err-watch}
+  commands   ~/.local/bin/{audio-doctor,config-audit,whatis,omarchy-audio-audit,omarchy-audio-watch,footprint,pw-err-watch,plugin-inventory}
   front end  ~/.local/bin/omarchy-studio (always a symlink to this checkout: it runs install.sh and uninstall.sh from here)
   unit       $XDG_CONFIG_HOME/systemd/user/omarchy-audio-watch.service (installed, not started)
   skill      ~/.claude/skills/audio-doctor/SKILL.md
@@ -65,6 +65,7 @@ KIT=(
   "omarchy-audio-watch:omarchy-audio-watch"
   "audit/footprint:footprint"
   "audit/pw-err-watch:pw-err-watch"
+  "audit/plugin-inventory:plugin-inventory"
 )
 
 # ------------------------------------------------------------------ dependencies

@@ -69,6 +69,7 @@ class CliHelpAndSafetyTests(unittest.TestCase):
             ("omarchy-audio-watch", "omarchy-audio-watch"),
             ("audit/footprint", "usage: footprint"),
             ("audit/pw-err-watch", "usage: pw-err-watch"),
+            ("audit/plugin-inventory", "usage: plugin-inventory"),
             ("omarchy-studio", "usage: omarchy-studio"),
         ]
         for script, expected in cases:
@@ -99,6 +100,9 @@ class CliHelpAndSafetyTests(unittest.TestCase):
             ("audit/pw-err-watch", ("--count",)),
             ("audit/pw-err-watch", ("--count", "-1")),
             ("audit/pw-err-watch", ("--interval", "0")),
+            ("audit/plugin-inventory", ("--no-such-flag",)),
+            ("audit/plugin-inventory", ("--lv2-dir",)),
+            ("audit/plugin-inventory", ("--yabridgectl", "")),
             ("omarchy-studio", ("--no-such-flag",)),
             ("omarchy-studio", ("no-such-cmd",)),
             ("omarchy-studio", ("install", "--start", "--no-start")),
@@ -174,6 +178,39 @@ class CliHelpAndSafetyTests(unittest.TestCase):
         self.assertEqual(len(d["samples"]), 1)
         self.assertIn("alsa_output.usb-Generic-00.pro-output-0#40", d["nodes"])
         self.assertNotIn("alsa_output.usb-RME_ADI-2_Pro__x-00.pro-output-0#41", d["nodes"])
+
+        self.assert_guard_unused()
+        self.assertFalse(os.path.exists(os.path.join(self.home, ".local", "state")))
+
+    def test_json_smoke_plugin_inventory(self):
+        # audit/plugin-inventory --json smoke check: offline, empty dirs, no yabridge / no guard stubs
+        env_pi = self.env.copy()
+        env_pi.update({
+            "PLUGIN_INVENTORY_LV2_DIRS": "",
+            "PLUGIN_INVENTORY_CLAP_DIRS": "",
+            "PLUGIN_INVENTORY_VST3_DIRS": "",
+            "PLUGIN_INVENTORY_VST2_DIRS": "",
+        })
+
+        def _reject_constant(val):
+            raise ValueError(f"Non-RFC-8259 JSON constant: {val}")
+
+        for args, expect_yab_status in (
+            (("--json", "--no-yabridge"), "skipped"),
+            (("--json", "--yabridgectl", "none"), "absent"),
+        ):
+            with self.subTest(args=args):
+                r = sp.run([os.path.join(REPO, "audit/plugin-inventory"), *args],
+                           env=env_pi, capture_output=True, text=True, timeout=15)
+                self.assertEqual(r.returncode, 0, f"{args}: stderr={r.stderr}")
+                self.assertEqual(r.stderr, "")
+                d = json.loads(r.stdout, parse_constant=_reject_constant)
+                self.assertEqual(d["schema"], "omarchy-studio.plugin-inventory.v1")
+                self.assertEqual(d["tool"], "audit/plugin-inventory")
+                self.assertIs(d["read_only"], True)
+                self.assertTrue({"totals", "native", "yabridge", "warnings"} <= set(d.keys()), d.keys())
+                self.assertEqual(d["totals"], {"native": 0, "bridged": 0, "all": 0})
+                self.assertEqual(d["yabridge"]["status"], expect_yab_status)
 
         self.assert_guard_unused()
         self.assertFalse(os.path.exists(os.path.join(self.home, ".local", "state")))
