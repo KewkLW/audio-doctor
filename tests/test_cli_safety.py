@@ -72,6 +72,7 @@ class CliHelpAndSafetyTests(unittest.TestCase):
             ("audit/plugin-inventory", "usage: plugin-inventory"),
             ("audit/omarchy-studio-session", "usage: omarchy-studio-session"),
             ("audit/omarchy-studio-rates", "usage: omarchy-studio-rates"),
+            ("audit/omarchy-studio-freeze", "usage: omarchy-studio-freeze"),
             ("audit/plugin-compat-db", "usage: plugin-compat-db"),
             ("omarchy-studio", "usage: omarchy-studio"),
         ]
@@ -112,6 +113,9 @@ class CliHelpAndSafetyTests(unittest.TestCase):
             ("audit/omarchy-studio-rates", ("--no-such-flag",)),
             ("audit/omarchy-studio-rates", ("no-such-cmd",)),
             ("audit/omarchy-studio-rates", ("render", "--dry-run")),
+            ("audit/omarchy-studio-freeze", ("--no-such-flag",)),
+            ("audit/omarchy-studio-freeze", ("no-such-cmd",)),
+            ("audit/omarchy-studio-freeze", ("freeze", "--days", "0")),
             ("audit/plugin-compat-db", ("--no-such-flag",)),
             ("audit/plugin-compat-db", ("no-such-cmd",)),
             ("audit/plugin-compat-db", ("diff", "onlyone")),
@@ -291,6 +295,71 @@ class CliHelpAndSafetyTests(unittest.TestCase):
         self.assertIs(d["database_present"], False)
         self.assertEqual(d["from_runtime"], "9.21")
         self.assertEqual(d["to_runtime"], "9.22")
+
+        self.assert_guard_unused()
+        self.assertFalse(os.path.exists(os.path.join(self.home, ".local", "state")))
+
+    def test_json_smoke_studio_freeze(self):
+        # Strict RFC 8259 --json smoke checks for audit/omarchy-studio-freeze
+        # (offline, read-only / dry-run, stubbed pacman, no guard stubs).
+        def _reject_constant(val):
+            raise ValueError(f"Non-RFC-8259 JSON constant: {val}")
+
+        pac_stub = os.path.join(self.tmp, "pacstub")
+        os.makedirs(pac_stub)
+        pac_p = os.path.join(pac_stub, "pacman")
+        with open(pac_p, "w") as f:
+            f.write(
+                "#!/bin/sh\n"
+                "if [ \"$1\" = \"-Q\" ]; then\n"
+                "  printf 'linux 6.12.1-arch1-1\\npipewire 1:1.2.7-1\\nwireplumber 0.5.7-1\\n'\n"
+                "  exit 0\n"
+                "fi\n"
+                "exit 1\n"
+            )
+        os.chmod(pac_p, 0o755)
+        env_fr = self.env.copy()
+        env_fr["PATH"] = f"{pac_stub}:{self.env['PATH']}"
+
+        # 1. status --json
+        r = sp.run([os.path.join(REPO, "audit/omarchy-studio-freeze"), "status", "--json"],
+                   env=env_fr, capture_output=True, text=True, timeout=15)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stderr, "")
+        d = json.loads(r.stdout, parse_constant=_reject_constant)
+        self.assertEqual(d["schema"], "omarchy-studio.freeze.v1")
+        self.assertEqual(d["command"], "status")
+        self.assertIs(d["ok"], True)
+        self.assertIs(d["freeze"]["present"], False)
+        self.assertIs(d["freeze"]["active"], False)
+        self.assertIn("audio_stack", d)
+        self.assertEqual(d["audio_stack"]["pipewire"], {"pipewire": "1:1.2.7-1"})
+
+        # 2. freeze --days 7 --dry-run --json
+        r = sp.run([os.path.join(REPO, "audit/omarchy-studio-freeze"), "freeze", "--days", "7", "--dry-run", "--json"],
+                   env=env_fr, capture_output=True, text=True, timeout=15)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stderr, "")
+        d = json.loads(r.stdout, parse_constant=_reject_constant)
+        self.assertEqual(d["schema"], "omarchy-studio.freeze.v1")
+        self.assertEqual(d["command"], "freeze")
+        self.assertIs(d["ok"], True)
+        self.assertIs(d["dry_run"], True)
+        self.assertIs(d["written"], False)
+        self.assertIn("advisory_note", d)
+
+        # 3. unfreeze --dry-run --json (no state file)
+        r = sp.run([os.path.join(REPO, "audit/omarchy-studio-freeze"), "unfreeze", "--dry-run", "--json"],
+                   env=env_fr, capture_output=True, text=True, timeout=15)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stderr, "")
+        d = json.loads(r.stdout, parse_constant=_reject_constant)
+        self.assertEqual(d["schema"], "omarchy-studio.freeze.v1")
+        self.assertEqual(d["command"], "unfreeze")
+        self.assertIs(d["ok"], True)
+        self.assertIs(d["dry_run"], True)
+        self.assertIs(d["was_frozen"], False)
+        self.assertIs(d["removed"], False)
 
         self.assert_guard_unused()
         self.assertFalse(os.path.exists(os.path.join(self.home, ".local", "state")))

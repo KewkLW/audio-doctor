@@ -36,7 +36,7 @@ fi
 IMAGE=${DOCKER_CLEAN_INSTALL_IMAGE:-archlinux:latest}
 TUSER=tester
 SRC=/work/audio-doctor
-KIT=(audio-doctor config-audit whatis omarchy-audio-audit omarchy-audio-watch footprint pw-err-watch plugin-inventory omarchy-studio-session omarchy-studio-rates plugin-compat-db omarchy-studio)
+KIT=(audio-doctor config-audit whatis omarchy-audio-audit omarchy-audio-watch footprint pw-err-watch plugin-inventory omarchy-studio-session omarchy-studio-rates omarchy-studio-freeze plugin-compat-db omarchy-studio)
 PKGS=(git python pipewire pipewire-audio wireplumber libpulse usbutils rt-tests)
 RME_ID=2a39:3fd2
 
