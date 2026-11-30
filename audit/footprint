@@ -6,7 +6,13 @@ swap), process/thread counts, load average, package temperature, average core cl
 (driver quantum, per-node busy/quantum, ERR). Saves ~/.local/state/omarchy-studio/footprint/NAME.json."""
 import glob, json, os, re, subprocess as sp, sys, time
 
-DIR = os.path.expanduser("~/.local/state/omarchy-studio/footprint")
+HOME = os.path.expanduser("~")
+STATE_HOME = os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local", "state")
+DIR = os.path.join(STATE_HOME, "omarchy-studio", "footprint")
+
+
+def short(path):
+    return path.replace(HOME, "~") if path else ""
 
 
 def rd(p, d=""):
@@ -91,10 +97,11 @@ def daw_running():
     return False
 
 
-def snap(name, secs):
+def snap(name, secs, as_json=False):
     global RME_ON
     RME_ON = rme_present()
-    if not RME_ON: print(RME_OFF, flush=True)  # the one neutral line: no ADI-2 node is metered or listed
+    if not RME_ON and not as_json:
+        print(RME_OFF, flush=True)  # the one neutral line: no ADI-2 node is metered or listed
     hz = os.sysconf("SC_CLK_TCK")
     s0, p0 = [int(x) for x in rd("/proc/stat").splitlines()[0].split()[1:]], proc_times()
     temps, mhz = [], []
@@ -128,7 +135,11 @@ def snap(name, secs):
           "daw_running": daw,
           "bitwig_running": bool(sp.run(["pgrep", "-f", "^/opt/bitwig-studio/bin/Bitwig"], capture_output=True).stdout.strip())}
     os.makedirs(DIR, exist_ok=True)
-    json.dump(js, open(f"{DIR}/{name}.json", "w"), indent=1)
+    with open(f"{DIR}/{name}.json", "w") as fh:
+        json.dump(js, fh, indent=1)
+    if as_json:
+        print(json.dumps({"command": "footprint", "mode": "snapshot", **js}, indent=1))
+        return
     m = js["memory"]
     print(f"footprint '{name}' ({secs} s, {js['time']}): CPU busy {js['cpu_busy_pct']}% of all threads, "
           f"memory used {m['used_gb']} / {m['total_gb']} GB (swap {m['swap_used_gb']} GB), {js['processes']} processes / {nthreads} threads, "
@@ -137,39 +148,117 @@ def snap(name, secs):
     print("  PipeWire running nodes: " + (", ".join(f"{n[:40]} q{r['quant']} b/q {r['b/q']}" for n, r in js["pipewire_running_nodes"].items()) or "none (graph idle)"))
 
 
-def compare(a, b):
-    A, B = (json.load(open(f"{DIR}/{x}.json")) for x in (a, b))
-    def row(label, f):
-        va, vb = f(A), f(B)
+def list_snaps(as_json=False):
+    rme = rme_present()
+    snaps = []
+    if os.path.isdir(DIR):
+        for p in sorted(glob.glob(os.path.join(DIR, "*.json"))):
+            try:
+                with open(p) as fh:
+                    j = json.load(fh)
+            except (OSError, json.JSONDecodeError):
+                continue
+            snaps.append({
+                "name": j.get("name") or os.path.basename(p)[:-5],
+                "time": j.get("time"),
+                "secs": j.get("secs"),
+                "cpu_busy_pct": j.get("cpu_busy_pct"),
+                "rme_module": j.get("rme_module"),
+                "daw_running": j.get("daw_running"),
+            })
+    if as_json:
+        print(json.dumps({
+            "command": "footprint",
+            "mode": "list",
+            "state_dir": short(DIR),
+            "rme_module": "on" if rme else "off",
+            "count": len(snaps),
+            "snapshots": snaps,
+        }, indent=1))
+        return 0
+    if not snaps:
+        print(f"no saved snapshots in {short(DIR)}")
+        return 0
+    for s in snaps:
+        print(f"  {s['name']:24} {str(s.get('time') or ''):20} {s.get('secs')}s  cpu={s.get('cpu_busy_pct')}%  daw={s.get('daw_running')}")
+    return 0
+
+
+def compare(a, b, as_json=False):
+    loaded = []
+    for x in (a, b):
+        p = os.path.join(DIR, f"{x}.json")
+        if not os.path.exists(p):
+            print(f"footprint: snapshot not found: {x} ({short(p)})", file=sys.stderr)
+            return 1
+        with open(p) as fh:
+            loaded.append(json.load(fh))
+    A, B = loaded
+    specs = [
+        ("cpu_busy_pct", "CPU busy, % of all threads", lambda j: j["cpu_busy_pct"]),
+        ("memory_used_gb", "memory used, GB", lambda j: j["memory"]["used_gb"]),
+        ("swap_used_gb", "swap used, GB", lambda j: j["memory"]["swap_used_gb"]),
+        ("processes", "processes", lambda j: j["processes"]),
+        ("threads", "threads", lambda j: j["threads"]),
+        ("pkg_temp_avg_c", "package temp avg, °C", lambda j: (j["pkg_temp_c"] or {}).get("avg")),
+        ("avg_core_mhz", "avg core clock, MHz", lambda j: j["avg_core_mhz"]),
+    ]
+    new_top = [[c, v] for c, v in B.get("top_cpu_pct_of_one_core", []) if c not in dict(A.get("top_cpu_pct_of_one_core", []))]
+    if as_json:
+        metrics = {}
+        for key, _label, fn in specs:
+            va, vb = fn(A), fn(B)
+            try:
+                delta = round(vb - va, 2)
+            except TypeError:
+                delta = None
+            metrics[key] = {"a": va, "b": vb, "delta": delta}
+        print(json.dumps({
+            "command": "footprint",
+            "mode": "compare",
+            "a": a,
+            "b": b,
+            "metrics": metrics,
+            "new_top_cpu_in_b": new_top,
+        }, indent=1))
+        return 0
+    print(f"  {'':34} {a:>14} {b:>14} {'change':>10}")
+    for _key, label, fn in specs:
+        va, vb = fn(A), fn(B)
         try: delta = f"{vb - va:+.2f}"
         except TypeError: delta = ""
         print(f"  {label:34} {str(va):>14} {str(vb):>14} {delta:>10}")
-    print(f"  {'':34} {a:>14} {b:>14} {'change':>10}")
-    row("CPU busy, % of all threads", lambda j: j["cpu_busy_pct"])
-    row("memory used, GB", lambda j: j["memory"]["used_gb"])
-    row("swap used, GB", lambda j: j["memory"]["swap_used_gb"])
-    row("processes", lambda j: j["processes"])
-    row("threads", lambda j: j["threads"])
-    row("package temp avg, °C", lambda j: (j["pkg_temp_c"] or {}).get("avg"))
-    row("avg core clock, MHz", lambda j: j["avg_core_mhz"])
-    print("  new top CPU in", b + ":", ", ".join(f"{c} {v}" for c, v in B["top_cpu_pct_of_one_core"] if c not in dict(A["top_cpu_pct_of_one_core"]))[:300])
+    print("  new top CPU in", b + ":", ", ".join(f"{c} {v}" for c, v in new_top)[:300])
+    return 0
 
 
-USAGE = """usage: footprint NAME [--secs 30] | footprint compare A B
+USAGE = """usage: footprint NAME [--secs 30] [--json] | footprint compare A B [--json] | footprint list [--json]
   -h, --help          print this and exit (no snapshot)
+  --json              machine-readable JSON output (bare --json lists saved snapshots)
+  list, status        list saved snapshots
   NAME [--secs N]     take a system + PipeWire snapshot over N seconds (default 30)
   compare A B         show the delta between two saved snapshots
 """
 
 
 if __name__ == "__main__":
-    a = sys.argv[1:]
-    if not a or any(x in ("-h", "--help") for x in a):
+    raw = sys.argv[1:]
+    if any(x in ("-h", "--help") for x in raw):
         print(USAGE, end=""); sys.exit(0)
+    as_json = "--json" in raw
+    a = [x for x in raw if x != "--json"]
+    if not a:
+        if as_json:
+            sys.exit(list_snaps(as_json=True))
+        print(USAGE, end=""); sys.exit(0)
+    elif a[0] in ("list", "status"):
+        if len(a) != 1:
+            print(f"footprint: unknown arguments: {' '.join(a[1:])}\n" + USAGE, end="", file=sys.stderr); sys.exit(2)
+        sys.exit(list_snaps(as_json=as_json))
     elif a[0] == "compare":
-        if len(a) != 3:
+        if len(a) != 3 or any(x.startswith("-") or "/" in x or x in (".", "..") for x in a[1:]):
             print("footprint: compare needs two snapshot names\n" + USAGE, end="", file=sys.stderr); sys.exit(2)
-        compare(a[1], a[2])
+        sys.exit(compare(a[1], a[2], as_json=as_json))
     else:
         name = a[0]
         if name.startswith("-") or "/" in name or name in (".", ".."):
@@ -179,4 +268,4 @@ if __name__ == "__main__":
             secs = int(a[2])
         elif len(a) != 1:
             print(f"footprint: unknown arguments: {' '.join(a[1:])}\n" + USAGE, end="", file=sys.stderr); sys.exit(2)
-        snap(name, secs)
+        snap(name, secs, as_json=as_json)
