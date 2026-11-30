@@ -240,6 +240,37 @@ class HardwareFixtureTests(unittest.TestCase):
                 self.assertIn("card0: NVIDIA", r.stdout)
         self.assertEqual(os.listdir(home), [])
 
+    def test_rme_card_is_gated_on_the_module_detect(self):
+        # An ADI-2 card in /proc/asound shows only while modules/rme-adi2/detect says present (lsusb stub).
+        self.f("proc/asound/cards",
+               " 0 [Pro00000000    ]: USB-Audio - ADI-2 Pro (00000000)\n"
+               "                      RME ADI-2 Pro (00000000) at usb-0000:00:14.0-2, high speed\n"
+               " 1 [PCH            ]: HDA-Intel - HDA Intel PCH\n"
+               "                      HDA Intel PCH at 0x6000000000 irq 200\n")
+        self.f("proc/asound/card0/usbid", "2a39:3fd2\n")
+        os.makedirs(os.path.join(self.root, "proc/asound/card1"))
+        self.link(self.pci("0000:00:1f.3", "0x040300"), "sys/class/sound/card1/device")
+        self.f("sys/devices/system/cpu/online", "0-1\n")
+        stub = os.path.join(self.root, "stub")
+        home = os.path.join(self.root, "scratch-home")
+        os.makedirs(home)
+        for present, want in ((False, ["HDA Intel PCH"]), (True, ["RME ADI-2 Pro", "HDA Intel PCH"])):
+            write(os.path.join(stub, "lsusb"), f"#!/bin/sh\nexit {0 if present else 1}\n")
+            os.chmod(os.path.join(stub, "lsusb"), 0o755)
+            env = {**os.environ, "OMARCHY_STUDIO_SYSROOT": self.root, "HOME": home, "PATH": f"{stub}:{os.environ['PATH']}",
+                   "XDG_DATA_HOME": os.path.join(home, "share"), "XDG_CONFIG_HOME": os.path.join(home, "cfg")}
+            for args in (["detect"], ["status"], ["detect", "--json"], ["--json", "status"]):
+                r = sp.run([CLI, *args], env=env, capture_output=True, text=True, stdin=sp.DEVNULL, timeout=60)
+                self.assertEqual((r.returncode, r.stderr), (0, ""), (present, args))
+                self.assertNotIn("00000000", r.stdout)
+                if not present:
+                    for word in ("RME", "ADI-2", "2a39", "rror"):
+                        self.assertNotIn(word, r.stdout, (args, word))
+                if "--json" in args:
+                    self.assertEqual([c["name"] for c in json.loads(r.stdout)["hardware"]["audio"]], want, args)
+                else:
+                    self.assertEqual("ADI-2" in r.stdout, present, args)
+
     def test_cpulist_and_serial_cleaning(self):
         self.assertEqual(self.m.parse_cpulist("0-2,5,7-8"), [0, 1, 2, 5, 7, 8])
         self.assertEqual(self.m.parse_cpulist("junk"), [])
@@ -268,8 +299,10 @@ class LiveReadOnlyTests(Scratch):
             for s in ("Installed: no", "Audio interfaces:", "CPU:", "GPU:"):
                 self.assertIn(s, r.stdout)
             self.assertNotIn("Traceback", r.stderr)
+            # the lsusb stub makes the RME module's detect say absent: nothing about the ADI-2 is shown
+            self.assertNotIn("ADI-2", r.stdout)
         self.assertEqual(tree(self.home), [])
-        self.assertEqual(self.guard_calls(), [])
+        self.assertEqual(self.guard_calls(allow=("lsusb",)), [])
 
     def test_doctor_audit_json_is_one_document(self):
         r = self.cli("doctor", "--audit", "--json")

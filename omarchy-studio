@@ -173,6 +173,20 @@ USB_PRO_VENDORS = {"2a39": "RME", "1235": "Focusrite", "0582": "Roland", "194f":
                    "0763": "M-Audio", "1397": "Behringer", "08bb": "Texas Instruments (generic USB audio)"}
 
 
+RME_USB_ID = "2a39:3fd2"   # the RME ADI-2 Pro, the one device the kit has a module for
+
+
+def rme_present():
+    """The RME module's contract (as in config-audit): modules/rme-adi2/detect decides, next to this script
+    in a checkout or else the installed kit copy. It reads lsusb/sysfs only; standby counts as absent."""
+    data = os.environ.get("XDG_DATA_HOME") or os.path.join(os.environ.get("HOME") or os.path.expanduser("~"), ".local", "share")
+    for d in (os.path.join(REPO, "modules", "rme-adi2", "detect"),
+              os.path.join(data, "audio-doctor", "modules", "rme-adi2", "detect")):
+        if os.access(d, os.X_OK):
+            return run([d], timeout=5)[0] == 0
+    return False
+
+
 def detect_audio(root="/"):
     proc = os.path.join(root, "proc", "asound")
     cards_txt = read(os.path.join(proc, "cards"), "") or ""
@@ -209,6 +223,9 @@ def detect_audio(root="/"):
                 card.update(bus="other", kind="other")
         card = {k: v for k, v in card.items() if v is not None}
         cards.append(card)
+    # A machine where the RME module's detect says absent sees nothing about the ADI-2 (no row, no count).
+    if any(c.get("usb_id") == RME_USB_ID for c in cards) and not rme_present():
+        cards = [c for c in cards if c.get("usb_id") != RME_USB_ID]
     return cards
 
 
