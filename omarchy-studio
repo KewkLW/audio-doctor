@@ -8,6 +8,10 @@ kit's data directory, which uninstall.sh never removes). A fresh install records
 there as applied, without running them. The only sudo is install --install-deps without --dry-run: one
 'sudo pacman -S --needed' for the missing required packages.
 
+session, rates and plugins hand the rest of the line to the kit tool of that name (audit/omarchy-studio-session,
+audit/omarchy-studio-rates, audit/plugin-inventory, audit/plugin-compat-db) and change only what that tool
+changes; omarchy-studio itself adds nothing to what they do.
+
 Hardware detection reads /proc and /sys (plus lspci for GPU names when installed). It never plays audio,
 opens a stream, or talks to a device: no pw-*, pactl, adi2 or module status calls.
 """
@@ -15,6 +19,7 @@ import json
 import math
 import os
 import re
+import shutil
 import subprocess as sp
 import sys
 
@@ -55,14 +60,27 @@ Commands:
   update [--apply]
                  version, git state against the local upstream ref (no fetch, no pull) and the
                  migration registry; --apply runs pending migrations
+  session ...    background app pause/whitelist: runs audit/omarchy-studio-session with the rest of the line
+                 (status, on, off, unpause ID, whitelist list|add|remove; 'session --help' for its usage)
+  rates ...      PipeWire studio rates drop-in: runs audit/omarchy-studio-rates with the rest of the line
+                 (status, render, apply, undo; 'rates --help' for its usage)
+  plugins [inventory|compat] ...
+                 inventory (the default): runs audit/plugin-inventory (read only plugin scan);
+                 compat: runs audit/plugin-compat-db (local compatibility database and grader);
+                 'plugins inventory --help' / 'plugins compat --help' for their usage
   help           this text
+
+  session, rates and plugins hand every word after the subcommand to the kit tool unchanged; a --json or
+  -h/--help given before the subcommand is passed on too. The tool's exit code is omarchy-studio's. The
+  tool is the one next to this checkout (audit/), else the installed command of the same name on PATH.
 
 Options:
   --json         machine-readable JSON on stdout (any position)
   -h, --help     this text (also after a command)
 
 Exit: 0 ok, 1 a finding or a failed step, 2 bad usage (nothing was run).
-status, detect, first-run, doctor and update never change audio settings. undo never uses sudo; install
+status, detect, first-run, doctor and update never change audio settings; session, rates and plugins do
+exactly what the delegated tool does (see its --help). undo never uses sudo; install
 uses it only for the one pacman command of --install-deps without --dry-run.
 """
 
@@ -77,21 +95,48 @@ COMMANDS = {
     "help": set(),
 }
 
+# Subcommands that hand the rest of the line to a kit tool: name -> tool (audit/<tool>, else <tool> on PATH).
+# plugins has its own second level: inventory (the default) or compat.
+DELEGATES = {
+    "session": "omarchy-studio-session",
+    "rates": "omarchy-studio-rates",
+}
+PLUGINS = {
+    "inventory": "plugin-inventory",
+    "compat": "plugin-compat-db",
+}
+PLUGINS_USAGE = f"""usage: {PROG} [--json] plugins [inventory|compat] [options]
+
+  inventory [options]   (the default) audit/plugin-inventory: read only scan of LV2, CLAP, VST3 and VST2
+                        plugins and yabridge bridges; '{PROG} plugins inventory --help' for its options
+  compat COMMAND ...    audit/plugin-compat-db: local plugin compatibility database and pre-switch grader
+                        (init, import-inventory, record, grade, diff, export-html);
+                        '{PROG} plugins compat --help' for its usage
+
+Every word after inventory or compat goes to the tool unchanged. Options right after 'plugins' (anything
+starting with '-') go to inventory. Neither tool launches Wine, loads a plugin or plays audio.
+"""
+
 
 class Usage(Exception):
     pass
 
 
 def parse_args(argv):
-    """-> (command, options set, json flag, help flag). Raises Usage before anything runs."""
+    """-> (command, options, json flag, help flag). Raises Usage before anything runs.
+
+    For session, rates and plugins the options are the list of words after the subcommand, untouched (the
+    tool parses them); for every other command a set of the flags given."""
     js = hp = False
     cmd = None
     opts = set()
-    for a in argv:
+    for i, a in enumerate(argv):
         if a == "--json":
             js = True
         elif a in ("-h", "--help"):
             hp = True
+        elif cmd is None and (a in DELEGATES or a == "plugins"):
+            return a, list(argv[i + 1:]), js, hp
         elif cmd is None and not a.startswith("-"):
             if a not in COMMANDS:
                 raise Usage(f"unknown command: {a}")
@@ -970,6 +1015,54 @@ def run_script(name, args, js):
         return 1, str(e)
 
 
+def find_tool(tool):
+    """audit/<tool> next to this checkout, else the installed <tool> on PATH, else None."""
+    path = os.path.join(REPO, "audit", tool)
+    if os.path.isfile(path) and os.access(path, os.X_OK):
+        return path
+    return shutil.which(tool)
+
+
+def delegate(cmd, tool, rest, js, hp):
+    """Run the kit tool with the rest of the line; its stdin, stdout, stderr and exit code are ours."""
+    path = find_tool(tool)
+    want_json = js or "--json" in rest   # the tool would have answered in JSON, so its stand-in error does too
+    if path is None:
+        msg = f"{tool} not found: neither {tilde(os.path.join(REPO, 'audit', tool))} nor {tool} on PATH"
+        if want_json:
+            emit(True, {"command": cmd, "tool": tool, "exit": 1, "error": msg})
+        print(f"{PROG}: {msg}", file=sys.stderr)
+        return 1
+    # A --json or --help given before the subcommand is passed on first; every tool takes them anywhere.
+    pre = (["--json"] if js else []) + (["--help"] if hp else [])
+    try:
+        rc = sp.call([path, *pre, *rest])
+    except OSError as e:
+        if want_json:
+            emit(True, {"command": cmd, "tool": tool, "exit": 1, "error": str(e)})
+        print(f"{PROG}: {tool} could not run: {e}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+    return rc if rc >= 0 else 128 - rc
+
+
+def cmd_plugins(rest, js, hp):
+    if rest and rest[0] in PLUGINS:
+        return delegate("plugins " + rest[0], PLUGINS[rest[0]], rest[1:], js, hp)
+    if rest and not rest[0].startswith("-"):
+        raise Usage(f"unknown plugins subcommand: {rest[0]} (inventory or compat)")
+    if hp or any(a in ("-h", "--help") for a in rest):
+        # 'plugins --help' describes both tools; 'plugins inventory --help' is the tool's own usage.
+        if js or "--json" in rest:
+            emit(True, {"command": "plugins", "usage": PLUGINS_USAGE, "subcommands": sorted(PLUGINS),
+                      "default": "inventory"})
+        else:
+            print(PLUGINS_USAGE, end="")
+        return 0
+    return delegate("plugins inventory", PLUGINS["inventory"], rest, js, hp)
+
+
 def cmd_install(opts, js):
     deps = None
     if "--install-deps" in opts:
@@ -1173,9 +1266,18 @@ def main(argv=None):
         print(f"{PROG}: {e}", file=sys.stderr)
         print(USAGE, end="", file=sys.stderr)
         return 2
+    if cmd == "plugins":
+        try:
+            return cmd_plugins(opts, js, hp)
+        except Usage as e:
+            print(f"{PROG}: {e}", file=sys.stderr)
+            print(PLUGINS_USAGE, end="", file=sys.stderr)
+            return 2
+    if cmd in DELEGATES:
+        return delegate(cmd, DELEGATES[cmd], opts, js, hp)
     if hp or cmd in (None, "help"):
         if js:
-            emit(js, {"usage": USAGE, "version": VERSION, "commands": sorted(COMMANDS)})
+            emit(js, {"usage": USAGE, "version": VERSION, "commands": sorted([*COMMANDS, *DELEGATES, "plugins"])})
         else:
             print(USAGE, end="")
         return 0
