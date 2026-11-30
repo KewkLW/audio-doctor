@@ -1,0 +1,667 @@
+#!/usr/bin/env python3
+"""plugin-inventory: 100% read-only Linux native + yabridge plugin scanner.
+
+Scans standard Linux native plugin directories (LV2, CLAP, VST3, VST2) and
+parses `yabridgectl status` (when installed) to produce a privacy-safe plugin
+inventory summary.
+
+Hard safety guarantees:
+- NEVER launches Wine or any Windows host executable.
+- NEVER loads, dlopens, or instantiates any plugin.
+- Plays NO audio and touches NO audio device or PipeWire graph.
+- Writes NO files.
+- Never emits raw private user paths or individual plugin names in default
+  text or JSON summaries.
+"""
+import json
+import os
+import re
+import shutil
+import subprocess as sp
+import sys
+
+SCHEMA = "omarchy-studio.plugin-inventory.v1"
+
+USAGE = """usage: plugin-inventory [options]
+  -h, --help                print this usage and exit (read-only, no scan)
+  --json                    strict RFC 8259 JSON output
+  --lv2-dir DIR             override LV2 search dir (repeatable)
+  --clap-dir DIR            override CLAP search dir (repeatable)
+  --vst3-dir DIR            override VST3 search dir (repeatable)
+  --vst2-dir DIR            override VST2 search dir (repeatable)
+  --yabridgectl PATH        override yabridgectl binary (or 'none' to disable)
+  --no-yabridge             skip yabridgectl status check
+
+Environment overrides (colon-separated dir lists, empty disables format):
+  PLUGIN_INVENTORY_LV2_DIRS
+  PLUGIN_INVENTORY_CLAP_DIRS
+  PLUGIN_INVENTORY_VST3_DIRS
+  PLUGIN_INVENTORY_VST2_DIRS
+  PLUGIN_INVENTORY_YABRIDGECTL
+"""
+
+FORMATS = ("lv2", "clap", "vst3", "vst2")
+
+DEFAULT_DIRS = {
+    "lv2": ("~/.lv2", "/usr/lib/lv2"),
+    "clap": ("~/.clap", "/usr/lib/clap"),
+    "vst3": ("~/.vst3", "/usr/lib/vst3"),
+    "vst2": ("~/.vst", "/usr/lib/vst"),
+}
+
+ENV_DIR_KEYS = {
+    "lv2": "PLUGIN_INVENTORY_LV2_DIRS",
+    "clap": "PLUGIN_INVENTORY_CLAP_DIRS",
+    "vst3": "PLUGIN_INVENTORY_VST3_DIRS",
+    "vst2": "PLUGIN_INVENTORY_VST2_DIRS",
+}
+
+ENV_YABRIDGECTL = "PLUGIN_INVENTORY_YABRIDGECTL"
+
+YABRIDGE_FORMATS = ("vst2", "vst3", "clap")
+
+_HEADER_PREFIXES = (
+    "yabridge path:",
+    "vst2 location:",
+    "vst3 location:",
+    "clap location:",
+    "libyabridge-",
+    "yabridge-host",
+    "warning:",
+    "error:",
+)
+
+_LOCATION_RE = re.compile(r"^(VST2|VST3|CLAP)\s+location:\s*'([^']+)'", re.I)
+_CHAINLOADER_RE = re.compile(r"^libyabridge-chainloader-(vst2|vst3|clap)\.so:\s*(.+)$", re.I)
+_HOST64_RE = re.compile(r"^yabridge-host\.exe:\s*(.+)$", re.I)
+_HOST32_RE = re.compile(r"^yabridge-host-32\.exe:\s*(.+)$", re.I)
+
+
+def _scrub_home(text, home=None):
+    """Replace the user's home directory with '~' so private paths never leak."""
+    if not text:
+        return ""
+    h = home if home is not None else os.path.expanduser("~")
+    if h and h != "/":
+        text = text.replace(h, "~")
+    return text
+
+
+def _normalize_for_match(raw_path, home=None):
+    p = (raw_path or "").strip().strip("'\"")
+    p = _scrub_home(p, home=home)
+    p = p.replace("\\", "/")
+    while "//" in p:
+        p = p.replace("//", "/")
+    return p
+
+
+def classify_path_category(raw_dir, home=None):
+    """Map a Windows/yabridge plugin directory path to a privacy-safe category."""
+    norm = _normalize_for_match(raw_dir, home=home)
+    low = norm.lower().rstrip("/")
+    if not low:
+        return "other"
+
+    is_wine = (
+        "/drive_c/" in low
+        or low.endswith("/drive_c")
+        or low.startswith("~/.wine/")
+        or low == "~/.wine"
+        or "/.wine/" in low
+        or "/pfx/drive_c" in low
+    )
+    if is_wine:
+        origin = "default-wine" if (low.startswith("~/.wine/") or low == "~/.wine") else "custom-wine"
+        after_c = ""
+        if "/drive_c/" in low:
+            after_c = low.split("/drive_c/", 1)[1]
+        elif low.endswith("/drive_c"):
+            after_c = ""
+
+        if after_c.startswith("program files/common files/vst3"):
+            return f"{origin}:common-vst3"
+        if after_c.startswith("program files/common files/clap"):
+            return f"{origin}:common-clap"
+        if after_c.startswith("program files/steinberg/vstplugins"):
+            return f"{origin}:steinberg-vst2"
+        if after_c.startswith("program files/vstplugins") or after_c.startswith("program files/vst"):
+            return f"{origin}:program-files-vst2"
+        if after_c.startswith("program files (x86)/common files/vst3"):
+            return f"{origin}:x86-common-vst3"
+        if after_c.startswith("program files (x86)/common files/clap"):
+            return f"{origin}:x86-common-clap"
+        if (
+            after_c.startswith("program files (x86)/steinberg/vstplugins")
+            or after_c.startswith("program files (x86)/vstplugins")
+            or after_c.startswith("program files (x86)/vst")
+        ):
+            return f"{origin}:x86-vst2"
+        if after_c.startswith("program files (x86)"):
+            return f"{origin}:program-files-x86"
+        if after_c.startswith("program files"):
+            return f"{origin}:program-files-other"
+        return f"{origin}:other"
+
+    if low.startswith(("/mnt/", "/media/", "/run/media/")):
+        return "external-mount"
+    if low.startswith(("/usr/", "/opt/", "/var/")):
+        return "system"
+    if low.startswith("~/") or low == "~":
+        return "user-home:other"
+    return "other"
+
+
+def resolve_format_dirs(fmt, cli_dirs=None, env=None):
+    """Resolve (raw_dir, label, scope) entries for a native plugin format."""
+    if cli_dirs is not None:
+        raw_list = list(cli_dirs)
+        source = "custom"
+    else:
+        env_map = os.environ if env is None else env
+        env_key = ENV_DIR_KEYS[fmt]
+        if env_key in env_map:
+            val = env_map[env_key].strip()
+            raw_list = [p for p in val.split(":") if p] if val else []
+            source = "custom"
+        else:
+            raw_list = list(DEFAULT_DIRS[fmt])
+            source = "default"
+
+    entries = []
+    custom_idx = 0
+    for raw in raw_list:
+        if source == "default":
+            scope = "user" if raw.startswith("~/") else "system"
+            label = raw
+        else:
+            custom_idx += 1
+            scope = "custom"
+            label = f"custom:{fmt}-{custom_idx}"
+        entries.append((raw, label, scope))
+    return entries
+
+
+def _is_excluded_yabridge_dir(dirname, full_path, excluded_realpaths):
+    if dirname.lower() == "yabridge":
+        return True
+    if excluded_realpaths:
+        try:
+            rp = os.path.realpath(full_path)
+        except OSError:
+            return False
+        if rp in excluded_realpaths:
+            return True
+    return False
+
+
+def scan_native_format(fmt, dir_entries, *, excluded_realpaths=None):
+    """Scan directories for a single native Linux plugin format (read-only).
+
+    Never loads or opens plugin binaries; inspects directory and file names only.
+    Skips yabridge subdirectories and configured yabridge target paths so bridged
+    plugins are not double-counted as native.
+    """
+    excluded = set(excluded_realpaths or ())
+    seen_realpaths = set()
+    dir_reports = []
+    total = 0
+    by_scope = {"user": 0, "system": 0, "custom": 0}
+    skipped_yabridge = 0
+
+    for raw_dir, label, scope in dir_entries:
+        expanded = os.path.expanduser(raw_dir)
+        if not os.path.isdir(expanded):
+            dir_reports.append({
+                "format": fmt,
+                "label": label,
+                "scope": scope,
+                "present": False,
+                "count": 0,
+            })
+            continue
+
+        try:
+            rp = os.path.realpath(expanded)
+        except OSError:
+            rp = expanded
+
+        if rp in seen_realpaths:
+            continue
+        seen_realpaths.add(rp)
+
+        count = 0
+        try:
+            for root, dirnames, filenames in os.walk(expanded, followlinks=False):
+                # Prune yabridge dirs first
+                keep_dirs = []
+                for d in dirnames:
+                    full = os.path.join(root, d)
+                    if _is_excluded_yabridge_dir(d, full, excluded):
+                        skipped_yabridge += 1
+                        continue
+                    low = d.lower()
+                    if fmt == "lv2" and low.endswith(".lv2"):
+                        count += 1
+                        continue
+                    if fmt == "vst3" and low.endswith(".vst3"):
+                        count += 1
+                        continue
+                    if fmt == "clap" and low.endswith(".clap"):
+                        count += 1
+                        continue
+                    if fmt == "vst2" and low.endswith((".lv2", ".vst3", ".clap")):
+                        # Do not descend into other plugin bundle formats inside a VST2 dir
+                        continue
+                    keep_dirs.append(d)
+                dirnames[:] = keep_dirs
+
+                for f in filenames:
+                    low = f.lower()
+                    if fmt == "clap" and low.endswith(".clap"):
+                        count += 1
+                    elif fmt == "vst3" and low.endswith(".vst3"):
+                        count += 1
+                    elif fmt == "vst2" and low.endswith(".so"):
+                        count += 1
+        except OSError:
+            pass
+
+        total += count
+        by_scope[scope] = by_scope.get(scope, 0) + count
+        dir_reports.append({
+            "format": fmt,
+            "label": label,
+            "scope": scope,
+            "present": True,
+            "count": count,
+        })
+
+    return {
+        "count": total,
+        "by_scope": by_scope,
+        "skipped_yabridge_dirs": skipped_yabridge,
+        "directories": dir_reports,
+    }
+
+
+def scan_native_plugins(*, cli_dirs=None, env=None, excluded_realpaths=None):
+    """Scan all four standard native Linux plugin formats (LV2, CLAP, VST3, VST2)."""
+    cli_map = cli_dirs or {}
+    by_format = {}
+    by_scope = {"user": 0, "system": 0, "custom": 0}
+    directories = []
+    total = 0
+    skipped_yabridge = 0
+
+    for fmt in FORMATS:
+        entries = resolve_format_dirs(fmt, cli_dirs=cli_map.get(fmt), env=env)
+        res = scan_native_format(fmt, entries, excluded_realpaths=excluded_realpaths)
+        by_format[fmt] = res["count"]
+        total += res["count"]
+        skipped_yabridge += res["skipped_yabridge_dirs"]
+        for k, v in res["by_scope"].items():
+            by_scope[k] = by_scope.get(k, 0) + v
+        directories.extend(res["directories"])
+
+    return {
+        "total": total,
+        "by_format": by_format,
+        "by_scope": by_scope,
+        "skipped_yabridge_dirs": skipped_yabridge,
+        "directories": directories,
+    }
+
+
+def _parse_yabridge_rhs(rhs):
+    """Parse right-hand side of a `yabridgectl status` plugin line after '::'.
+
+    Examples:
+      'VST3, legacy, 64-bit, synced'
+      'VST3, bundle, 64-bit, synced'
+      'VST2, 32-bit, synced'
+      'CLAP, 64-bit, not synced'
+    """
+    tokens = [t.strip() for t in rhs.split(",") if t.strip()]
+    fmt = "unknown"
+    arch = "unknown"
+    status = "unknown"
+
+    if tokens:
+        t0 = tokens[0].lower()
+        if t0 in ("vst2", "vst3", "clap"):
+            fmt = t0
+        else:
+            fmt = re.sub(r"[^a-z0-9_-]+", "_", t0) or "unknown"
+
+    status_candidates = []
+    for tok in tokens[1:]:
+        low = tok.lower()
+        if low in ("64-bit", "32-bit"):
+            arch = low
+        elif low in ("bundle", "legacy"):
+            continue
+        else:
+            status_candidates.append(low)
+
+    if status_candidates:
+        raw_status = status_candidates[-1]
+        status = re.sub(r"\s+", "_", raw_status)
+        status = re.sub(r"[^a-z0-9_-]+", "_", status).strip("_") or "unknown"
+
+    return fmt, arch, status
+
+
+def parse_yabridgectl_status(stdout, *, home=None):
+    """Parse `yabridgectl status` stdout into privacy-safe grouped counts.
+
+    Returns (report_dict, target_locations_set).
+    Individual plugin names and raw directory paths are never stored in report_dict.
+    """
+    by_format = {f: 0 for f in YABRIDGE_FORMATS}
+    by_status = {}
+    by_arch = {}
+    by_path_category = {}
+    chainloaders = {"vst2": False, "vst3": False, "clap": False}
+    host_64_present = False
+    host_32_present = False
+    target_locations = set()
+    seen_dirs = set()
+    current_category = "other"
+    total = 0
+
+    for raw_line in (stdout or "").splitlines():
+        if not raw_line.strip():
+            continue
+
+        stripped = raw_line.strip()
+        low_stripped = stripped.lower()
+
+        # Header metadata lines
+        m_loc = _LOCATION_RE.match(stripped)
+        if m_loc:
+            loc_path = os.path.expanduser(m_loc.group(2).strip())
+            if loc_path:
+                try:
+                    target_locations.add(os.path.realpath(loc_path))
+                except OSError:
+                    target_locations.add(loc_path)
+            continue
+
+        m_cl = _CHAINLOADER_RE.match(stripped)
+        if m_cl:
+            chainloaders[m_cl.group(1).lower()] = "<not found>" not in m_cl.group(2).lower()
+            continue
+
+        m_h64 = _HOST64_RE.match(stripped)
+        if m_h64:
+            host_64_present = "<not found>" not in m_h64.group(1).lower()
+            continue
+
+        m_h32 = _HOST32_RE.match(stripped)
+        if m_h32:
+            host_32_present = "<not found>" not in m_h32.group(1).lower()
+            continue
+
+        if low_stripped.startswith(_HEADER_PREFIXES):
+            continue
+
+        # Plugin entry line: indented and contains '::'
+        if "::" in raw_line and (raw_line[0].isspace() or raw_line.startswith("\t")):
+            left, rhs = raw_line.split("::", 1)
+            if not left.strip():
+                continue
+            fmt, arch, status = _parse_yabridge_rhs(rhs)
+            total += 1
+            by_format[fmt] = by_format.get(fmt, 0) + 1
+            by_status[status] = by_status.get(status, 0) + 1
+            by_arch[arch] = by_arch.get(arch, 0) + 1
+            by_path_category[current_category] = by_path_category.get(current_category, 0) + 1
+            continue
+
+        # Directory section header line (non-indented path)
+        if not raw_line[0].isspace():
+            if stripped.endswith("/") or stripped.startswith(("/", "~/")) or "/drive_c" in low_stripped:
+                seen_dirs.add(stripped)
+                current_category = classify_path_category(stripped, home=home)
+
+    report = {
+        "available": True,
+        "status": "ok",
+        "total": total,
+        "directories_count": len(seen_dirs),
+        "by_format": by_format,
+        "by_status": dict(sorted(by_status.items())),
+        "by_arch": dict(sorted(by_arch.items())),
+        "by_path_category": dict(sorted(by_path_category.items())),
+        "host_64_present": host_64_present,
+        "host_32_present": host_32_present,
+        "chainloaders": chainloaders,
+    }
+    return report, target_locations
+
+
+def _empty_yabridge(status, *, error=None):
+    out = {
+        "available": False,
+        "status": status,
+        "total": 0,
+        "directories_count": 0,
+        "by_format": {f: 0 for f in YABRIDGE_FORMATS},
+        "by_status": {},
+        "by_arch": {},
+        "by_path_category": {},
+        "host_64_present": False,
+        "host_32_present": False,
+        "chainloaders": {"vst2": False, "vst3": False, "clap": False},
+    }
+    if error:
+        out["error"] = error
+    return out
+
+
+def collect_yabridge_status(*, yabridgectl_override=None, skip=False, env=None, timeout=15):
+    """Run `yabridgectl status` (read-only) if installed, degrading cleanly when absent."""
+    if skip:
+        return _empty_yabridge("skipped"), set()
+
+    env_map = os.environ if env is None else env
+    if yabridgectl_override is not None:
+        cmd = yabridgectl_override
+    elif ENV_YABRIDGECTL in env_map:
+        cmd = env_map[ENV_YABRIDGECTL].strip()
+    else:
+        cmd = shutil.which("yabridgectl", path=env_map.get("PATH"))
+
+    if not cmd or cmd.lower() == "none":
+        return _empty_yabridge("absent"), set()
+
+    # If a path was explicitly provided, verify it exists and is executable
+    resolved = cmd if os.path.sep in cmd else shutil.which(cmd, path=env_map.get("PATH"))
+    if not resolved or not os.access(resolved, os.X_OK):
+        return _empty_yabridge("absent"), set()
+
+    home = env_map.get("HOME") or os.path.expanduser("~")
+    try:
+        proc = sp.run(
+            [resolved, "status"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=dict(env_map),
+        )
+    except FileNotFoundError:
+        return _empty_yabridge("absent"), set()
+    except sp.TimeoutExpired:
+        return _empty_yabridge("error", error=f"yabridgectl status timed out after {timeout}s"), set()
+    except OSError as exc:
+        return _empty_yabridge("error", error=_scrub_home(str(exc), home=home)), set()
+
+    if proc.returncode != 0:
+        detail = _scrub_home((proc.stderr or proc.stdout or "").strip().splitlines()[0] if (proc.stderr or proc.stdout or "").strip() else f"exit {proc.returncode}", home=home)
+        return _empty_yabridge("error", error=f"yabridgectl status exited {proc.returncode}: {detail}"), set()
+
+    return parse_yabridgectl_status(proc.stdout, home=home)
+
+
+def build_inventory(*, cli_dirs=None, yabridgectl_override=None, no_yabridge=False, env=None):
+    """Build the complete read-only plugin inventory report."""
+    yabridge, target_locations = collect_yabridge_status(
+        yabridgectl_override=yabridgectl_override,
+        skip=no_yabridge,
+        env=env,
+    )
+    native = scan_native_plugins(
+        cli_dirs=cli_dirs,
+        env=env,
+        excluded_realpaths=target_locations,
+    )
+
+    warnings = []
+    if yabridge["status"] == "error":
+        warnings.append("yabridge: yabridgectl status failed (degraded to native-only)")
+    elif yabridge["available"]:
+        n32 = yabridge["by_arch"].get("32-bit", 0)
+        if n32 > 0 and not yabridge["host_32_present"]:
+            warnings.append(
+                f"yabridge: {n32} 32-bit bridged plugin(s) detected but yabridge-host-32.exe is not found"
+            )
+        unsynced = sum(v for k, v in yabridge["by_status"].items() if k != "synced")
+        if unsynced > 0:
+            warnings.append(f"yabridge: {unsynced} bridged plugin(s) not in synced state")
+
+    return {
+        "schema": SCHEMA,
+        "tool": "audit/plugin-inventory",
+        "read_only": True,
+        "totals": {
+            "native": native["total"],
+            "bridged": yabridge["total"],
+            "all": native["total"] + yabridge["total"],
+        },
+        "native": native,
+        "yabridge": yabridge,
+        "warnings": warnings,
+    }
+
+
+def _fmt_kv(mapping, order=None):
+    if not mapping:
+        return "none"
+    keys = list(order) if order else sorted(mapping.keys())
+    extra = [k for k in sorted(mapping.keys()) if k not in keys]
+    parts = [f"{k}={mapping[k]}" for k in keys + extra if k in mapping]
+    return ", ".join(parts) if parts else "none"
+
+
+def format_summary_text(report):
+    """Format a concise, privacy-safe human-readable inventory summary."""
+    nat = report["native"]
+    yab = report["yabridge"]
+    nf = nat["by_format"]
+    lines = [
+        "plugin-inventory (read-only: no Wine, no plugin loading, no audio)",
+        f"Native Linux plugins: {nat['total']} "
+        f"(LV2: {nf['lv2']}, CLAP: {nf['clap']}, VST3: {nf['vst3']}, VST2: {nf['vst2']})",
+    ]
+    scope_parts = [f"{k}: {nat['by_scope'][k]}" for k in ("user", "system", "custom") if nat["by_scope"].get(k, 0) > 0 or k in ("user", "system")]
+    skip_note = f" (yabridge subdirs skipped: {nat['skipped_yabridge_dirs']})" if nat["skipped_yabridge_dirs"] else ""
+    lines.append(f"  {', '.join(scope_parts)}{skip_note}")
+
+    if yab["status"] == "absent":
+        lines.append("Bridged Windows plugins (yabridgectl): absent (yabridgectl not installed)")
+    elif yab["status"] == "skipped":
+        lines.append("Bridged Windows plugins (yabridgectl): skipped (--no-yabridge)")
+    elif yab["status"] == "error":
+        lines.append(f"Bridged Windows plugins (yabridgectl): error ({yab.get('error', 'unknown')})")
+    else:
+        lines.append(
+            f"Bridged Windows plugins (yabridgectl): {yab['total']} across {yab['directories_count']} dir(s)"
+        )
+        lines.append(f"  format: {_fmt_kv(yab['by_format'], order=('vst3', 'vst2', 'clap'))}")
+        lines.append(f"  status: {_fmt_kv(yab['by_status'])}")
+        lines.append(f"  arch: {_fmt_kv(yab['by_arch'])}")
+        lines.append(f"  path categories: {_fmt_kv(yab['by_path_category'])}")
+        h64 = "present" if yab["host_64_present"] else "missing"
+        h32 = "present" if yab["host_32_present"] else "missing"
+        lines.append(f"  hosts: 64-bit={h64}, 32-bit={h32}")
+
+    tot = report["totals"]
+    lines.append(f"Total plugins: {tot['all']} (native: {tot['native']}, bridged: {tot['bridged']})")
+
+    if report["warnings"]:
+        lines.append("Warnings:")
+        for w in report["warnings"]:
+            lines.append(f"  - {w}")
+
+    return "\n".join(lines) + "\n"
+
+
+def parse_args(argv):
+    """Parse CLI arguments. Returns ('help', None), ('bad', msg), or ('ok', opts)."""
+    if any(a in ("-h", "--help") for a in argv):
+        return "help", None
+
+    opts = {
+        "json": False,
+        "dirs": {},
+        "yabridgectl": None,
+        "no_yabridge": False,
+    }
+    dir_flag_map = {
+        "--lv2-dir": "lv2",
+        "--clap-dir": "clap",
+        "--vst3-dir": "vst3",
+        "--vst2-dir": "vst2",
+    }
+
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--json":
+            opts["json"] = True
+            i += 1
+        elif a == "--no-yabridge":
+            opts["no_yabridge"] = True
+            i += 1
+        elif a in dir_flag_map:
+            if i + 1 >= len(argv) or not argv[i + 1]:
+                return "bad", f"{a} requires a non-empty directory path"
+            fmt = dir_flag_map[a]
+            opts["dirs"].setdefault(fmt, []).append(argv[i + 1])
+            i += 2
+        elif a == "--yabridgectl":
+            if i + 1 >= len(argv) or not argv[i + 1]:
+                return "bad", "--yabridgectl requires a path (or 'none')"
+            opts["yabridgectl"] = argv[i + 1]
+            i += 2
+        else:
+            return "bad", a
+
+    return "ok", opts
+
+
+def main(argv=None):
+    kind, val = parse_args(sys.argv[1:] if argv is None else argv)
+    if kind == "help":
+        print(USAGE, end="")
+        return 0
+    if kind == "bad":
+        print(f"plugin-inventory: invalid argument: {val}", file=sys.stderr)
+        print(USAGE, end="", file=sys.stderr)
+        return 2
+
+    report = build_inventory(
+        cli_dirs=val["dirs"] or None,
+        yabridgectl_override=val["yabridgectl"],
+        no_yabridge=val["no_yabridge"],
+    )
+    if val["json"]:
+        print(json.dumps(report, indent=2, allow_nan=False))
+    else:
+        print(format_summary_text(report), end="")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
