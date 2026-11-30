@@ -996,11 +996,12 @@ class InstallDepsTests(Scratch):
 
 
 DELEGATED = {"session": "omarchy-studio-session", "rates": "omarchy-studio-rates",
+             "freeze": "omarchy-studio-freeze",
              "plugins inventory": "plugin-inventory", "plugins compat": "plugin-compat-db"}
 
 
 class DelegateStubTests(Scratch):
-    """session, rates and plugins against stub kit tools: the exact argv, stdin and exit code handed through."""
+    """session, rates, freeze and plugins against stub kit tools: the exact argv, stdin and exit code handed through."""
 
     def setUp(self):
         super().setUp()
@@ -1038,6 +1039,9 @@ class DelegateStubTests(Scratch):
             (["session", "whitelist", "add", "y"], ["omarchy-studio-session", "whitelist", "add", "y"]),
             (["rates", "apply", "--dry-run"], ["omarchy-studio-rates", "apply", "--dry-run"]),
             (["rates", "render"], ["omarchy-studio-rates", "render"]),
+            (["freeze", "status"], ["omarchy-studio-freeze", "status"]),
+            (["freeze", "freeze", "--days", "14", "--dry-run"], ["omarchy-studio-freeze", "freeze", "--days", "14", "--dry-run"]),
+            (["freeze", "bundle-diff", "--previous"], ["omarchy-studio-freeze", "bundle-diff", "--previous"]),
             (["plugins"], ["plugin-inventory"]),
             (["plugins", "--no-yabridge", "--lv2-dir", "/x"], ["plugin-inventory", "--no-yabridge", "--lv2-dir", "/x"]),
             (["plugins", "inventory", "--vst3-dir", "d"], ["plugin-inventory", "--vst3-dir", "d"]),
@@ -1048,6 +1052,7 @@ class DelegateStubTests(Scratch):
              ["plugin-compat-db", "record", "--note", "--json", "--plugin", "help"]),
             (["session", "whitelist", "add", "status"], ["omarchy-studio-session", "whitelist", "add", "status"]),
             (["rates", "--bogus"], ["omarchy-studio-rates", "--bogus"]),
+            (["freeze", "--bogus"], ["omarchy-studio-freeze", "--bogus"]),
         ]
         for args, want in cases:
             open(self.log, "w").close()
@@ -1064,6 +1069,9 @@ class DelegateStubTests(Scratch):
             (["session", "--json", "status"], ["omarchy-studio-session", "--json", "status"]),
             (["--json", "rates", "render"], ["omarchy-studio-rates", "--json", "render"]),
             (["rates", "render", "--json"], ["omarchy-studio-rates", "render", "--json"]),
+            (["--json", "freeze", "status"], ["omarchy-studio-freeze", "--json", "status"]),
+            (["freeze", "status", "--json"], ["omarchy-studio-freeze", "status", "--json"]),
+            (["freeze", "--json", "status"], ["omarchy-studio-freeze", "--json", "status"]),
             (["--json", "plugins"], ["plugin-inventory", "--json"]),
             (["plugins", "--json"], ["plugin-inventory", "--json"]),
             (["--json", "plugins", "inventory"], ["plugin-inventory", "--json"]),
@@ -1075,6 +1083,10 @@ class DelegateStubTests(Scratch):
             (["session", "-h"], ["omarchy-studio-session", "-h"]),
             (["-h", "rates"], ["omarchy-studio-rates", "--help"]),
             (["rates", "apply", "--help"], ["omarchy-studio-rates", "apply", "--help"]),
+            (["--help", "freeze"], ["omarchy-studio-freeze", "--help"]),
+            (["-h", "freeze"], ["omarchy-studio-freeze", "--help"]),
+            (["freeze", "--help"], ["omarchy-studio-freeze", "--help"]),
+            (["freeze", "-h"], ["omarchy-studio-freeze", "-h"]),
             (["plugins", "inventory", "--help"], ["plugin-inventory", "--help"]),
             (["--help", "plugins", "compat"], ["plugin-compat-db", "--help"]),
             (["plugins", "compat", "-h"], ["plugin-compat-db", "-h"]),
@@ -1090,7 +1102,8 @@ class DelegateStubTests(Scratch):
     def test_exit_code_stdout_and_stdin_are_the_tools(self):
         for rc in ("0", "1", "2", "3"):
             self.env["STUB_RC"] = rc
-            for args in (["session", "status"], ["rates", "render"], ["plugins"], ["plugins", "compat", "grade"]):
+            for args in (["session", "status"], ["rates", "render"], ["freeze", "status"],
+                         ["plugins"], ["plugins", "compat", "grade"]):
                 r = self.run_cli(*args, stdin=f"in-{rc}\n")
                 self.assertEqual(r.returncode, int(rc), args)
                 self.assertEqual(r.stdout, f"in-{rc}\n", args)   # stdin reached the tool, its stdout is ours as is
@@ -1108,8 +1121,9 @@ class DelegateStubTests(Scratch):
             self.assertNotIn("Traceback", r.stderr, args)
         # flags before the subcommand that omarchy-studio does not know, and a delegate word after another
         # command, are omarchy-studio's own usage errors
-        for args in (["--dry-run", "session", "on"], ["--db", "x", "plugins", "compat"], ["status", "session"],
-                     ["detect", "plugins"], ["doctor", "rates"]):
+        for args in (["--dry-run", "session", "on"], ["--days", "7", "freeze", "freeze"],
+                     ["--db", "x", "plugins", "compat"], ["status", "session"],
+                     ["status", "freeze"], ["detect", "plugins"], ["doctor", "rates"]):
             r = self.run_cli(*args)
             self.assertEqual(r.returncode, 2, args)
             self.assertEqual(r.stdout, "", args)
@@ -1137,6 +1151,7 @@ class DelegateStubTests(Scratch):
             self.stub(os.path.join(bindir, tool))
         self.env["PATH"] = f"{bindir}:{self.env['PATH']}"
         for args, tool in ((["session", "status"], "omarchy-studio-session"), (["rates", "render"], "omarchy-studio-rates"),
+                           (["freeze", "status"], "omarchy-studio-freeze"),
                            (["plugins"], "plugin-inventory"), (["plugins", "compat", "grade"], "plugin-compat-db")):
             open(self.log, "w").close()
             r = self.run_cli(*args)
@@ -1155,6 +1170,7 @@ class DelegateStubTests(Scratch):
         self.env["PATH"] = self.guard + ":/usr/bin:/bin"   # none of the kit tools on PATH
         for args, tool, command in ((["session", "status"], "omarchy-studio-session", "session"),
                                     (["rates", "render"], "omarchy-studio-rates", "rates"),
+                                    (["freeze", "status"], "omarchy-studio-freeze", "freeze"),
                                     (["plugins"], "plugin-inventory", "plugins inventory"),
                                     (["plugins", "compat", "grade"], "plugin-compat-db", "plugins compat")):
             r = self.run_cli(*args)
@@ -1174,6 +1190,8 @@ class DelegateStubTests(Scratch):
         m = load_cli()
         self.assertEqual(m.parse_args(["session", "status", "--json"]), ("session", ["status", "--json"], False, False))
         self.assertEqual(m.parse_args(["--json", "rates", "apply", "--dry-run"]), ("rates", ["apply", "--dry-run"], True, False))
+        self.assertEqual(m.parse_args(["--json", "freeze", "freeze", "--days", "7", "--dry-run"]),
+                         ("freeze", ["freeze", "--days", "7", "--dry-run"], True, False))
         self.assertEqual(m.parse_args(["-h", "plugins"]), ("plugins", [], False, True))
         self.assertEqual(m.parse_args(["plugins", "compat", "--help"]), ("plugins", ["compat", "--help"], False, False))
         with self.assertRaises(m.Usage):
@@ -1199,6 +1217,8 @@ class DelegateRealToolTests(Scratch):
     def test_help_exits_0_with_each_tools_usage(self):
         cases = [(["session", "--help"], "usage: omarchy-studio-session"), (["--help", "session"], "usage: omarchy-studio-session"),
                  (["rates", "--help"], "usage: omarchy-studio-rates"), (["-h", "rates"], "usage: omarchy-studio-rates"),
+                 (["freeze", "--help"], "usage: omarchy-studio-freeze"), (["--help", "freeze"], "usage: omarchy-studio-freeze"),
+                 (["-h", "freeze"], "usage: omarchy-studio-freeze"),
                  (["plugins", "inventory", "--help"], "usage: plugin-inventory"),
                  (["plugins", "compat", "--help"], "usage: plugin-compat-db"),
                  (["--help", "plugins", "compat"], "usage: plugin-compat-db"),
@@ -1208,10 +1228,10 @@ class DelegateRealToolTests(Scratch):
             self.assertEqual(r.returncode, 0, (args, r.stderr))
             self.assertIn(want, r.stdout, args)
         r = self.cli("--help")
-        for w in ("session", "rates", "plugins [inventory|compat]"):
+        for w in ("session", "rates", "freeze", "plugins [inventory|compat]"):
             self.assertIn(w, r.stdout)
         d = json.loads(self.cli("--json", "--help").stdout)
-        self.assertTrue({"session", "rates", "plugins"} <= set(d["commands"]))
+        self.assertTrue({"session", "rates", "freeze", "plugins"} <= set(d["commands"]))
         self.assertEqual(tree(self.home), [])
         self.assertEqual(self.guard_calls(), [])
 
@@ -1219,6 +1239,8 @@ class DelegateRealToolTests(Scratch):
         cases = [["session", "--bogus"], ["session", "bogus"], ["--json", "session", "bogus"], ["session", "status", "--bogus"],
                  ["session", "on", "--force"], ["session"], ["rates", "--bogus"], ["rates", "bogus"], ["rates"],
                  ["--json", "rates", "apply", "--bogus"], ["rates", "render", "extra"],
+                 ["freeze"], ["freeze", "--bogus"], ["freeze", "bogus"], ["--json", "freeze", "bogus"],
+                 ["freeze", "status", "--bogus"], ["freeze", "freeze", "--days", "0"],
                  ["plugins", "bogus"], ["plugins", "--bogus"], ["plugins", "inventory", "--bogus"],
                  ["--json", "plugins", "inventory", "--bogus"], ["plugins", "compat"], ["plugins", "compat", "bogus"],
                  ["plugins", "compat", "--bogus"], ["plugins", "compat", "grade", "--bogus"], ["--json", "plugins", "compat", "nope"]]
@@ -1233,9 +1255,18 @@ class DelegateRealToolTests(Scratch):
 
     def test_json_before_and_after_the_subcommand(self):
         db = os.path.join(self.tmp, "compat.db")
+        pac_stub = os.path.join(self.tmp, "pacstub")
+        os.makedirs(pac_stub)
+        pac_p = os.path.join(pac_stub, "pacman")
+        write(pac_p, '#!/bin/sh\nif [ "$1" = "-Q" ]; then\n  printf "linux 6.12.1-arch1-1\\npipewire 1:1.2.7-1\\n"\n  exit 0\nfi\nexit 1\n')
+        os.chmod(pac_p, 0o755)
+        self.env["PATH"] = f"{pac_stub}:{self.env['PATH']}"
         cases = [(["session", "status"], "omarchy-studio.session.v1"),
                  (["rates", "render"], "omarchy-studio.rates.v1"),
                  (["rates", "apply", "--dry-run"], "omarchy-studio.rates.v1"),
+                 (["freeze", "status"], "omarchy-studio.freeze.v1"),
+                 (["freeze", "freeze", "--days", "7", "--dry-run"], "omarchy-studio.freeze.v1"),
+                 (["freeze", "unfreeze", "--dry-run"], "omarchy-studio.freeze.v1"),
                  (["plugins"], "omarchy-studio.plugin-inventory.v1"),
                  (["plugins", "inventory"], "omarchy-studio.plugin-inventory.v1"),
                  (["plugins", "compat", "--db", db, "grade"], "omarchy-studio.plugin-compat-db.v1")]
