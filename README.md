@@ -22,21 +22,22 @@ Make sure `~/.local/bin` is on your `PATH`. Every command supports `-h` / `--hel
 
 | Command | What it does |
 |---|---|
-| `omarchy-studio install [--start\|--no-start] [--force] [--link]` | Runs `install.sh` from this checkout (no sudo), then prints the first-run hardware report. |
+| `omarchy-studio install [--start\|--no-start] [--force] [--link] [--first-run [--no-audio]] [--install-deps [--dry-run]]` | Runs `install.sh` from this checkout (no sudo by default), then prints the first-run hardware report. A fresh install records bundled migrations as applied so `update` shows none pending. `--first-run` prints the full hardware plus baseline report after install (`--no-audio` skips PipeWire). `--install-deps` installs missing required Arch packages first with one `sudo pacman -S --needed ...` call; add `--dry-run` to print that command without running anything. |
 | `omarchy-studio undo` | Runs `uninstall.sh`: removes everything `install.sh` placed and keeps your data in `~/.local/state/omarchy-studio/`. |
 | `omarchy-studio status` | Shows what is installed (manifest, commands, watch unit, modules) and the detected hardware. |
 | `omarchy-studio detect` | Runs the read-only first-run hardware report: audio interfaces, CPU P-core / E-core topology, and GPU. |
+| `omarchy-studio first-run [--no-audio]` | Read-only hardware report plus baseline recommendations (CPU governor, kernel preemption, threaded interrupts, realtime limits, USB power, power tuners, NVIDIA driver, PipeWire graph buffer size). Plays nothing. Reads the live graph clock with one passive `pw-metadata -n settings 0`; `--no-audio` reads `/proc`, `/sys`, and config files only (no PipeWire tool, safe under an audio hold). Names `omarchy-audio-audit --first-run` as the next step without starting it. |
 | `omarchy-studio doctor [--audit]` | Runs `audio-doctor` (passive live diagnosis, plays nothing) then `config-audit`. `--audit` runs `config-audit` only. |
 | `omarchy-studio update [--apply]` | Shows version, git state against the local upstream ref (no fetch, no pull), and the migration registry. `--apply` runs pending migrations. |
 | `omarchy-studio help` | Prints usage and exits 0 (same as `-h` / `--help`, accepted before or after a command). |
 
-Pass `--json` in any position for machine-readable JSON on stdout. Exit codes: `0` ok, `1` finding or failed step, `2` bad usage (nothing was run). `status`, `detect`, `doctor`, and `update` never change audio settings; `install` and `undo` never use sudo.
+Pass `--json` in any position for machine-readable JSON on stdout (with `install --install-deps`, `--json` requires `--dry-run` and exits `2` otherwise). Exit codes: `0` ok, `1` finding or failed step, `2` bad usage (nothing was run). `status`, `detect`, `first-run`, `doctor`, and `update` never change audio settings. `undo` never uses sudo; `install` uses sudo only for the single `sudo pacman -S --needed ...` call of `--install-deps` without `--dry-run`.
 
 ## The tools
 
 | Command | What it does |
 |---|---|
-| `omarchy-studio` | Single front end for `install`, `undo`, `status`, `detect`, `doctor`, and `update`. |
+| `omarchy-studio` | Single front end for `install`, `undo`, `status`, `detect`, `first-run`, `doctor`, and `update`. |
 | `audio-doctor` | Walks the audio chain (services, hardware, routing, real signal levels, dead-capture detection, optional device state, stale apps) and prints `VERDICT:` first. Takes ~3 s, passive by default. Start here for any "no sound" problem. |
 | `config-audit` | Reads every PipeWire and WirePlumber drop-in via `spa-json-dump` and compares it with the running graph. Reports config traps that break audio later (loopbacks that never relink, missing targets, files that do not parse). |
 | `whatis` | Names the real app behind a generic process name (browser web apps, Wine/Proton, AppImage, Electron, Flatpak, scripts) and flags apps that lost audio after a PipeWire restart. |
@@ -52,7 +53,9 @@ All commands accept `-h` / `--help` (exit 0 without running) and reject unknown 
 Every kit command supports `--json` on stdout:
 
 ```bash
-omarchy-studio --json status                        # also works with install, undo, detect, doctor, update
+omarchy-studio --json status                        # also works with install, undo, detect, first-run, doctor, update
+omarchy-studio first-run --no-audio --json          # read-only hardware + baseline JSON without calling PipeWire
+omarchy-studio install --install-deps --dry-run --json  # missing required packages + pacman command JSON (no sudo)
 audio-doctor --json                                 # full hop-by-hop JSON report (or --audit --json)
 config-audit --json                                 # drop-in list + findings JSON
 whatis --json                                       # defaults to --audio; also accepts PID|NAME, --gui, --audio
@@ -75,7 +78,9 @@ audit/pw-err-watch --once --json                    # single JSON report (--coun
 
 ## Install
 
-`omarchy-studio install` runs `./install.sh` and then prints the first-run hardware report. `./install.sh` needs no sudo and never installs packages. It places:
+`omarchy-studio install` runs `./install.sh` and then prints the first-run hardware report (add `--first-run` for the full hardware plus baseline recommendations report, or `--first-run --no-audio` to skip PipeWire). `./install.sh` needs no sudo and never installs packages. On a fresh install (when neither the install manifest nor `~/.local/state/omarchy-studio/migrations/` existed before the run), `omarchy-studio install` records all bundled migrations as applied in `~/.local/state/omarchy-studio/migrations/` once the manifest is written, without running them, so `omarchy-studio update` reports nothing pending (this also happens if `install.sh` exits 1 after placing the kit, for example due to a missing required tool). Reinstalls, upgrades, and reinstalls after `omarchy-studio undo` (which keeps `~/.local/state/omarchy-studio/`) are not fresh installs, so pending migrations stay pending for `omarchy-studio update --apply`.
+
+`./install.sh` places:
 
 - `omarchy-studio` in `~/.local/bin/omarchy-studio` (always a symlink to this checkout so it can find `install.sh` and `uninstall.sh`)
 - the six kit commands (`audio-doctor`, `config-audit`, `whatis`, `omarchy-audio-audit`, `omarchy-audio-watch`, `footprint`) in `~/.local/bin` (copies; `--link` makes symlinks to the checkout instead)
@@ -98,7 +103,7 @@ systemctl --user enable --now omarchy-audio-watch.service
 
 ### Dependencies
 
-The installer checks these and prints the `pacman` command for anything missing. `./install.sh --check` runs only the check.
+The installer checks these and prints the `pacman` command for anything missing. `./install.sh --check` runs only the check. To preview the package install command through `omarchy-studio` without running sudo or installing anything, run `omarchy-studio install --install-deps --dry-run` (also accepts `--json`). To install missing required Arch packages before running `install.sh`, run `omarchy-studio install --install-deps` (executes one `sudo pacman -S --needed ...` call; if nothing is missing, it skips sudo).
 
 | Needed for | Commands | Arch package |
 |---|---|---|
@@ -138,13 +143,13 @@ Actions that change runtime state only happen when you explicitly invoke them:
 
 ## The one sudo prompt
 
-Only `omarchy-audio-audit` uses sudo, once per run, for its read-only root latency probes: `cyclictest`, `rtla` timerlat, `turbostat`, and `lspci` (to read PCIe power states). The root helper only measures; it changes nothing.
+`omarchy-audio-audit` uses sudo once per run for its read-only root latency probes: `cyclictest`, `rtla` timerlat, `turbostat`, and `lspci` (to read PCIe power states). The root helper only measures; it changes nothing.
 
 - **Interactive terminal (default):** runs `sudo -v` once on your terminal so you can enter your password (or use PAM push / fingerprint), then launches the root helper without prompting again.
 - **Unattended modes:** `--sudo ntfy` uses non-interactive PAM push approval; `--sudo keyring` reads the password from the desktop keyring via `secret-tool`.
 - **No sudo:** `omarchy-audio-audit --no-root` skips the root probes on purpose. If sudo is cancelled or fails, the audit skips the root probes, notes it in the report, and still runs everything else.
 
-No other command and neither install script uses sudo.
+The only other sudo path in the kit is the opt-in `omarchy-studio install --install-deps` (without `--dry-run`), which runs a single `sudo pacman -S --needed ...` call when required Arch packages are missing. Default `omarchy-studio install`, `--install-deps --dry-run`, `omarchy-studio undo`, `./install.sh`, `./uninstall.sh`, and all other kit commands never use sudo.
 
 ## With or without an RME ADI-2 Pro
 
