@@ -62,7 +62,12 @@ Every kit command now supports `-h` / `--help` (exit 0 without touching audio or
 | `omarchy-audio-watch`          | `--help`, no arguments (prints usage), unknown command (exit 2), `status --json` (scratch HOME) | `run` (long sampler) |
 | `audit/footprint`              | `--help`, no arguments (prints usage), unknown flag (exit 2), `list --json` (scratch HOME) | `NAME` (30 s snapshot) |
 | `audit/pw-err-watch`           | `--help` (exit 0, no pw-top run), an unknown flag (exit 2) | any poll: `--once`, `--count N`, no arguments (watches until Ctrl-C) |
-| `omarchy-studio`               | `--help`, `--no-such-flag` (exit 2), `status --json`, `detect --json`, `update --json`, `first-run --no-audio --json`, `install --install-deps --dry-run --json` (all in a scratch HOME; read only, no audio, no sudo) | `install` (other than `--install-deps --dry-run`), `first-run` without `--no-audio` (queries `pw-metadata`), `undo`, `update --apply` (runs migrations), `doctor` without `--audit` (reads the live graph) |
+| `omarchy-studio`               | `--help`, `--no-such-flag` (exit 2), `status --json`, `detect --json`, `update --json`, `first-run --no-audio --json`, `install --install-deps --dry-run --json`, `session --help`, `session status --json`, `rates --help`, `rates render --json`, `plugins --help`, `plugins inventory --help`, `plugins inventory --no-yabridge --json` (empty dirs), `plugins compat --help`, `plugins compat grade --json` (all in a scratch HOME; read only, no audio, no sudo) | `install` (other than `--install-deps --dry-run`), `first-run` without `--no-audio` (queries `pw-metadata`), `undo`, `update --apply` (runs migrations), `doctor` without `--audit` (reads the live graph), `session on`/`off`/`unpause` without `--dry-run`, `rates status` (queries `pw-metadata`), `rates apply`/`undo` without `--dry-run`, `plugins compat` writes outside a scratch HOME |
+| `audit/omarchy-studio-session` | `--help`, `--no-such-flag` (exit 2), `status --json`, `whitelist list --json`, `on --dry-run --json`, `off --dry-run --json` (all in a scratch HOME) | `on`, `off`, `unpause` without `--dry-run` (freezes or thaws live systemd user units); `whitelist add`/`remove` outside a scratch HOME |
+| `audit/omarchy-studio-rates`   | `--help`, `--no-such-flag` (exit 2), `render --json`, `apply --dry-run --json`, `undo --dry-run --json` (scratch HOME) | `status` (queries `pw-metadata`); `apply`/`undo` without `--dry-run` outside a scratch HOME |
+| `audit/plugin-compat-db`       | `--help`, `--no-such-flag` (exit 2), `init --json`, `grade --json` (scratch HOME or `--db` in a scratch dir) | any write (`init`, `import-inventory`, `record`, `export-html`) outside a scratch HOME or `--db` |
+| `audit/omarchy-studio-freeze`  | `--help`, `--no-such-flag` (exit 2), `status --json`, `freeze --dry-run --json`, `unfreeze --dry-run --json` (scratch HOME; read only `pacman -Q` and `uname -r`, no sudo) | `freeze`, `unfreeze`, `snapshot-versions` outside a scratch HOME |
+| `plugins/omarchy-studio/manifest.json` | JSON parse and schema check (required keys `schemaVersion`, `id`, `name`, `version`, `kinds`, `entryPoints`, and entry point files exist) | loading the plugin into the live Omarchy bar |
 | `install.sh`                   | `--help`, `--check` (deps only)        | a real install outside a scratch HOME           |
 | `uninstall.sh`                 | `--help`                               | a real uninstall                                |
 | `modules/rme-adi2/detect`      | as is (lsusb / sysfs read only)        |                                                 |
@@ -118,7 +123,7 @@ done
 export PATH
 W=$(git rev-parse --show-toplevel) || exit 1
 S=$(mktemp -d /tmp/verify-noaudio.XXXXXX) || exit 1
-mkdir -p "$S/home" "$S/nousb" "$S/guard"; : >"$S/guard/called"
+mkdir -p "$S/home" "$S/nousb" "$S/guard" "$S/empty"; : >"$S/guard/called"
 printf '#!/bin/sh\nexit 1\n' >"$S/nousb/lsusb"; chmod +x "$S/nousb/lsusb"   # RME absent
 for t in pw-play pw-cat pw-record pw-metadata adi2 sudo stress-ng; do
   printf '#!/bin/sh\necho "%s $*" >>"%s/guard/called"\nexit 1\n' "$t" "$S" >"$S/guard/$t"; chmod +x "$S/guard/$t"
@@ -144,6 +149,12 @@ cd "$W" || exit 1
 step "1a bash -n (${#SH[@]} shell files)" 0 bash -c 'r=0; for f; do bash -n "$f" || r=1; done; exit $r' _ "${SH[@]}"
 step "1b python ast.parse (${#PY[@]} files)" 0 python3 -I -c 'import ast,sys
 for f in sys.argv[1:]: ast.parse(open(f).read(), f)' "${PY[@]}"
+step "1c plugins/omarchy-studio/manifest.json" 0 python3 -I -c 'import json,os,sys
+p=sys.argv[1]; d=json.load(open(p)); req=("schemaVersion","id","name","version","kinds","entryPoints")
+miss=[k for k in req if k not in d]; assert not miss and isinstance(d["entryPoints"], dict), f"bad manifest: {miss}"
+base=os.path.dirname(p)
+for k,v in d["entryPoints"].items(): assert os.path.isfile(os.path.join(base, v)), f"missing entryPoint {k}: {v}"
+print("manifest ok:", d["id"], d["version"], len(d), "keys")' "$W/plugins/omarchy-studio/manifest.json"
 # 2 shellcheck at error level (SC1087 excluded, as the merge gate does)
 step "2 shellcheck -S error" 0 shellcheck -S error -e SC1087 "${SH[@]}"
 # 3 install, use and uninstall in a scratch HOME, RME absent
@@ -174,10 +185,24 @@ step "4t omarchy-studio --help"        0   "${GH[@]}" "$W/omarchy-studio" --help
 step "4u omarchy-studio --no-such-flag" 2  "${GH[@]}" "$W/omarchy-studio" --no-such-flag
 step "4v audit/pw-err-watch --help"    0   "${GH[@]}" "$W/audit/pw-err-watch" --help
 step "4w audit/pw-err-watch --no-such-flag" 2 "${GH[@]}" "$W/audit/pw-err-watch" --no-such-flag
-# 5 --json validity across the kit, read only modes, scratch HOME. Prints the command name and the
-# key count only, never values (detect, first-run and update hold hardware and git details). Exit 3:
-# not a JSON object naming the expected command; otherwise the command's own exit code
+step "4x audit/omarchy-studio-session --help" 0 "${GH[@]}" "$W/audit/omarchy-studio-session" --help
+step "4y audit/omarchy-studio-session --no-such-flag" 2 "${GH[@]}" "$W/audit/omarchy-studio-session" --no-such-flag
+step "4z audit/omarchy-studio-rates --help" 0 "${GH[@]}" "$W/audit/omarchy-studio-rates" --help
+step "4aa audit/omarchy-studio-rates --no-such-flag" 2 "${GH[@]}" "$W/audit/omarchy-studio-rates" --no-such-flag
+step "4ab audit/plugin-compat-db --help" 0 "${GH[@]}" "$W/audit/plugin-compat-db" --help
+step "4ac audit/plugin-compat-db --no-such-flag" 2 "${GH[@]}" "$W/audit/plugin-compat-db" --no-such-flag
+step "4ad audit/omarchy-studio-freeze --help" 0 "${GH[@]}" "$W/audit/omarchy-studio-freeze" --help
+step "4ae audit/omarchy-studio-freeze --no-such-flag" 2 "${GH[@]}" "$W/audit/omarchy-studio-freeze" --no-such-flag
+step "4af omarchy-studio session --help" 0 "${GH[@]}" "$W/omarchy-studio" session --help
+step "4ag omarchy-studio rates --help" 0   "${GH[@]}" "$W/omarchy-studio" rates --help
+step "4ah omarchy-studio plugins --help" 0 "${GH[@]}" "$W/omarchy-studio" plugins --help
+step "4ai omarchy-studio plugins inventory --help" 0 "${GH[@]}" "$W/omarchy-studio" plugins inventory --help
+step "4aj omarchy-studio plugins compat --help" 0 "${GH[@]}" "$W/omarchy-studio" plugins compat --help
+# 5 --json validity across the kit, read only modes, scratch HOME. Prints the command or tool name
+# and the key count only, never values (detect, first-run and update hold hardware and git details).
+# Exit 3: not a JSON object naming the expected command or tool; otherwise the command's own exit code
 JC='want=$1; shift; o=$("$@"); r=$?; echo "command exit $r"; printf "%s\n" "$o" | python3 -I -c "import json,sys; d=json.load(sys.stdin); assert isinstance(d, dict) and d.get(\"command\") == sys.argv[1], \"command is not \" + sys.argv[1]; print(\"JSON object, command\", d[\"command\"] + \",\", len(d), \"keys\")" "$want" || { echo "not the expected JSON"; exit 3; }; exit $r'
+JT='want=$1; shift; o=$("$@"); r=$?; echo "command exit $r"; printf "%s\n" "$o" | python3 -I -c "import json,sys; d=json.load(sys.stdin); assert isinstance(d, dict) and d.get(\"tool\") == sys.argv[1], \"tool is not \" + sys.argv[1]; print(\"JSON object, tool\", d[\"tool\"] + \",\", len(d), \"keys\")" "$want" || { echo "not the expected JSON"; exit 3; }; exit $r'
 step "5a omarchy-studio status --json" 0   "${GH[@]}" bash -c "$JC" _ status "$W/omarchy-studio" status --json
 step "5b omarchy-studio detect --json" 0   "${GH[@]}" bash -c "$JC" _ detect "$W/omarchy-studio" detect --json
 step "5c omarchy-studio update --json" 0   "${GH[@]}" bash -c "$JC" _ update "$W/omarchy-studio" update --json
@@ -187,6 +212,14 @@ step "5f omarchy-audio-audit status --json" 0 "${GH[@]}" bash -c "$JC" _ omarchy
 step "5g whatis --json 1 (one pid)"    0   "${GH[@]}" bash -c "$JC" _ whatis "$W/whatis" --json 1
 step "5h omarchy-studio first-run --no-audio --json" 0 "${GH[@]}" bash -c "$JC" _ first-run "$W/omarchy-studio" first-run --no-audio --json
 step "5i omarchy-studio install --install-deps --dry-run --json" 0 "${GH[@]}" bash -c "$JC" _ install "$W/omarchy-studio" install --install-deps --dry-run --json
+step "5j audit/omarchy-studio-session status --json" 0 "${GH[@]}" bash -c "$JC" _ status "$W/audit/omarchy-studio-session" status --json
+step "5k audit/omarchy-studio-rates render --json" 0 "${GH[@]}" bash -c "$JC" _ render "$W/audit/omarchy-studio-rates" render --json
+step "5l audit/plugin-compat-db grade --json" 0 "${GH[@]}" bash -c "$JC" _ grade "$W/audit/plugin-compat-db" grade --json
+step "5m audit/omarchy-studio-freeze status --json" 0 "${GH[@]}" bash -c "$JC" _ status "$W/audit/omarchy-studio-freeze" status --json
+step "5n omarchy-studio session status --json" 0 "${GH[@]}" bash -c "$JC" _ status "$W/omarchy-studio" session status --json
+step "5o omarchy-studio rates render --json" 0 "${GH[@]}" bash -c "$JC" _ render "$W/omarchy-studio" rates render --json
+step "5p omarchy-studio plugins compat grade --json" 0 "${GH[@]}" bash -c "$JC" _ grade "$W/omarchy-studio" plugins compat grade --json
+step "5q omarchy-studio plugins inventory --no-yabridge --json" 0 "${GH[@]}" bash -c "$JT" _ audit/plugin-inventory "$W/omarchy-studio" plugins inventory --no-yabridge --lv2-dir "$S/empty" --clap-dir "$S/empty" --vst3-dir "$S/empty" --vst2-dir "$S/empty" --json
 # 6 RME module: detect must say absent (stub lsusb); then no RME specific command runs
 step "6a rme-adi2/detect (expect 1)"   1   "${GH[@]}" "$W/modules/rme-adi2/detect"
 echo; echo "== 6b RME specific commands: skipped (detect reports the device absent; module status and studio-keepalive are not run)"
