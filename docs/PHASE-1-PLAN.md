@@ -333,7 +333,8 @@ Two parts:
    Delegate=cpu cpuset io memory pids
    ```
 
-   It takes effect at the next login. The check above then lists `cpuset`.
+   It takes effect when the user manager starts again: a reboot, or the next login when no session
+   or linger keeps it alive. The check above then lists `cpuset`.
 
 2. A user slice for agents, `~/.config/systemd/user/omarchy-studio-agents.slice`:
 
@@ -358,10 +359,13 @@ Revert, one command. It frees the running agents right away, then removes the sl
 systemctl --user set-property --runtime omarchy-studio-agents.slice AllowedCPUs= && rm ~/.config/systemd/user/omarchy-studio-agents.slice && systemctl --user daemon-reload
 ```
 
-An empty `AllowedCPUs=` resets the limit. `systemctl --user set-property --runtime <slice>
-AllowedCPUs=` is accepted and `systemctl --user show -p AllowedCPUs` then prints an empty value.
+An empty `AllowedCPUs=` resets the limit: on a live slice, `set-property --runtime <slice> AllowedCPUs=0-1`
+then `set-property --runtime <slice> AllowedCPUs=` takes `systemctl --user show -p AllowedCPUs` from
+`0-1` back to empty. `--runtime` keeps its drop-in under `$XDG_RUNTIME_DIR`, which is gone at the next
+boot.
 
-The delegation drop-in has its own revert (one sudo, takes effect at the next login):
+The delegation drop-in has its own revert (one sudo, takes effect when the user manager starts
+again):
 
 ```
 sudo sh -c 'rm -f /etc/systemd/system/user@.service.d/50-omarchy-studio-cpuset.conf && systemctl daemon-reload'
@@ -387,11 +391,13 @@ missing measurement is `null`, never `NaN` or `-Infinity`.
 |---|---|---|
 | `ok` | bool | `false` when any finding is a `BREAK`. Drives the verdict dot. |
 | `verdict` | string | tooltip text |
-| `findings` | list of `{severity, hop, message, fix}` | right-click list. `severity` is `BREAK`, `WARN`, `INFO` or `OK`, sorted in that order. `fix` is a string, empty when there is none. |
+| `findings` | list of `{severity, hop, message, fix}` | right-click list. `severity` is `BREAK`, `WARN`, `INFO` or `OK`, sorted in that order. `fix` is a string, empty when there is none. Findings that come from `config-audit` also carry `check` and `file` (a string, empty when none). The widget reads only the four common keys. |
 | `issues` | list | the same list as `findings` (alias). The widget reads `findings`. |
 | `took_s` | number | shown in the tooltip |
 | `rme_module` | `"on"` or `"off"` | not used |
-| `default_sink`, `services`, `hardware`, `sinks`, `streams`, `apps` | objects and lists | not used by the widget |
+| `default_sink` | string or `null` | not used |
+| `services`, `hardware`, `sinks` | objects | not used |
+| `streams`, `apps` | lists | not used |
 | `rme` | object or `null` | not used. It is `null` unless the RME module's `detect` says present and `adi2` answers. |
 
 Measured values in `sinks` and `streams` (`level`) are a number or `null`. Exit status is 0 after a
@@ -417,7 +423,7 @@ here for reading):
 | `deltas` | object | the same keys, only nodes whose counter grew since the last poll |
 | `delta_total` | int | sum of `deltas` |
 | `total_errors` | int | sum of all deltas since the watcher started |
-| `added`, `vanished`, `rebaselined` | lists of keys | nodes that appeared, disappeared, or whose counter went down (re-baselined) |
+| `added`, `vanished`, `rebaselined` | lists of keys | nodes that appeared (baselined at their current counter, so earlier errors are not counted), disappeared, or whose counter went down (re-baselined, no delta) |
 
 The first poll is the baseline: its `delta_total` is 0 by construction. The xrun counter is
 `total_errors` of the latest line, counted from when the widget started the watcher. "xruns in the
@@ -444,7 +450,7 @@ to count xruns.
 |---|---|---|
 | `command` | `"status"` | sanity check |
 | `version` | string | tooltip |
-| `install.installed` | bool | if `false`, the widget shows "kit not installed" and stops |
+| `install.installed` | bool | tooltip note only. It is `false` when no `install.sh` manifest exists, for example on a hand-linked setup where the tools still work, so the widget does not stop on it |
 | `install.manifest`, `install.source`, `install.data_dir` | string | not used |
 | `install.data_dir_exists` | bool | not used |
 | `install.commands` | list of `{name, kind, state}` | not used. `kind` is `link` or `copy`, `state` is `ok`, `changed` or `missing` |
@@ -528,10 +534,10 @@ need playback: they wait for any audio hold to be lifted.
 | 6 | Graph settings | `pw-metadata -n settings 0` | `clock.*` keys | `clock.allowed-rates` holds all six rates, `clock.force-rate` 0 |
 | 7 | xruns under normal load | `pw-err-watch --json --count 300 --interval 2` (10 minutes, usual agent load) | `total_errors`, `totals` | not higher than before, at the tracking preset |
 | 8 | System footprint | `footprint before-p1` then `footprint after-p1`, then `footprint compare before-p1 after-p1` | CPU, temperature, clocks, graph | no regression the user notices |
-| 9 | Scheduling latency, idle and stress | `omarchy-audio-audit --label before-p1` (one sudo for the root probes; `--no-root` without them) | worst latency per core class, with and without the C-state hold | P-core worst case under stress lower than before |
+| 9 | **audio** Scheduling latency, idle and stress | `omarchy-audio-audit --label before-p1` (one sudo for the root probes; `--no-root` without them; its buffer sweep is item 10) | worst latency per core class, with and without the C-state hold | P-core worst case under stress lower than before |
 | 10 | **audio** xruns per buffer size | part of item 9 (buffer sweep) | interface xruns per quantum | zero at the chosen tracking quantum |
 | 11 | **audio** DAW at the tracking preset | `omarchy-audio-audit --daw 60` with the user's usual project open | xruns at the current size per load | zero at idle, not more than before under stress |
-| 12 | **audio** native rate | play a 96 kHz file, read `pw-top` | driver rate | the driver runs at 96000, no resampler node |
+| 12 | **audio** native rate | play a 96 kHz file, read `pw-top` (RATE column of the driver and of the stream) | driver rate, stream rate | the driver's rate equals the stream's 96000 |
 | 13 | Session on/off round trip | `omarchy-studio --json session status`, then `session on`, `session off`, `session status` again | both status outputs | `state` is `off` and every `live` value equals the first read |
 | 14 | Full revert | `omarchy-studio undo realtime`, `undo rates`, reboot, repeat items 1, 2, 4 and 6 | the JSON | identical to the "before" run |
 
@@ -541,8 +547,8 @@ and it is **audio**.
 
 ## 6. Read-only facts this plan rests on
 
-Checked on a current Omarchy install with PipeWire 1.6, WirePlumber 0.5 and systemd 262, without
-changing anything:
+Checked on a current Omarchy install with PipeWire 1.6, WirePlumber 0.5 and systemd 262. All reads,
+except the `AllowedCPUs=` probe, which used a throwaway transient slice and removed it after:
 
 - `pw-metadata -n settings 0` lists `clock.rate`, `clock.allowed-rates`, `clock.quantum`,
   `clock.min-quantum`, `clock.max-quantum`, `clock.force-quantum` and `clock.force-rate`, so rates
@@ -554,8 +560,9 @@ changing anything:
   drop-ins.
 - `rtirq.service` is a oneshot running `rtirq start` and `rtirq stop`, configured by
   `/etc/rtirq.conf`.
-- `systemctl --user set-property --runtime <slice> AllowedCPUs=` accepts an empty value and resets
-  the limit.
+- On a live user slice, `systemctl --user set-property --runtime <slice> AllowedCPUs=` takes the
+  property from a set list back to empty.
+- `/proc/interrupts` names the USB host controller's IRQ `xhci_hcd`.
 - The JSON keys in section 4.1 come from the master versions of `audio-doctor`,
   `audit/pw-err-watch` and `omarchy-studio`, read from the source and checked against real runs.
 
@@ -570,7 +577,8 @@ changing anything:
 5. The quiet-park list: which background units session mode may stop.
 6. rtirq scope: raise every `xhci_hcd` controller (simple, the default above) or only the controller
    the interface hangs off (precise, needs a small Studio unit instead of the rtirq name list).
-7. Verify on a fresh VM with a UKI boot setup that `limine-update` picks up the new drop-in.
+7. Verify on a fresh VM with a UKI boot setup that `limine-update` picks up the new drop-in, and that
+   the `Delegate=` drop-in gives the user manager `cpuset` after a reboot.
 8. Verify which Omarchy shell call returns the DND state, so session mode can read before it
    toggles.
 9. Whether `session on` should also move a DAW that is already running onto the P-cores, or leave
