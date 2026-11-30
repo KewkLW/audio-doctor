@@ -1,0 +1,700 @@
+#!/usr/bin/env python3
+"""omarchy-studio-session: pause and resume background apps for a studio session.
+
+"Paused Background Apps" are systemd user units the user opted in to, listed
+one per line in $XDG_CONFIG_HOME/omarchy-studio/session-park.list. `on` pauses
+them with the cgroup freezer (`systemctl --user freeze`), `off` resumes them
+(`systemctl --user thaw`). Nothing is stopped or killed: a paused app keeps its
+memory and open files and continues where it was after a resume.
+
+Hard safety guarantees:
+- Only units from the opt-in park list are ever paused. Studio never decides
+  on its own what to pause.
+- A protected unit is never paused, whatever the park list or an explicit id
+  says: PipeWire, pipewire-pulse, WirePlumber and other sound servers, the
+  kit's safety watchers, agents and the agent board, the compositor, shell and
+  desktop session plumbing, and the unit this command itself runs in (or any
+  unit whose cgroup holds an agent or sound server process). The check runs at
+  the moment of the pause, not only when listing.
+- Never touches CPU cores, cpusets, IRQs, PipeWire settings or volumes, never
+  uses sudo, never plays a sound, never touches system units (only --user).
+- Only units this tool paused (recorded in the state file) are resumed.
+  A failed resume keeps its state entry, exits 1 and names what is left.
+- --dry-run and --help write nothing.
+
+State:     $XDG_STATE_HOME/omarchy-studio/session.state.json
+Whitelist: $XDG_CONFIG_HOME/omarchy-studio/session-whitelist.json
+
+Test hooks (never needed in normal use):
+  OMARCHY_STUDIO_SESSION_SYSTEMCTL    systemctl binary to run (default: systemctl)
+  OMARCHY_STUDIO_SESSION_PROC         /proc root (default: /proc)
+  OMARCHY_STUDIO_SESSION_CGROUP_ROOT  cgroup2 root (default: /sys/fs/cgroup)
+  main(argv, runner=...) takes an injectable runner object (see Runner).
+"""
+import datetime
+import fnmatch
+import json
+import os
+import re
+import subprocess as sp
+import sys
+import tempfile
+
+SCHEMA = "omarchy-studio.session.v1"
+STATE_SCHEMA = "omarchy-studio.session-state.v1"
+WHITELIST_SCHEMA = "omarchy-studio.session-whitelist.v1"
+
+USAGE = """usage: omarchy-studio-session [--json] [--dry-run] <command> [args]
+
+Pause opt-in background apps (systemd user units) during a studio session.
+
+commands:
+  status                    paused items, whitelisted items and candidates
+  on [--dry-run]            pause every eligible candidate
+  off [--dry-run]           resume every item this tool paused
+  unpause <id> [--dry-run]  resume one paused item now and update the state
+  whitelist list            items that are never paused
+  whitelist add <id>        never pause <id>; resumes it now if it is paused
+  whitelist remove <id>     allow <id> to be paused again
+
+options:
+  -h, --help                print this usage and exit (changes nothing)
+  --json                    strict RFC 8259 JSON output
+  --dry-run                 print what would change, change nothing
+
+<id> is a systemd user unit name (example.service, app-example.scope);
+a name without a suffix means <name>.service.
+
+Candidates are the units listed one per line in
+  $XDG_CONFIG_HOME/omarchy-studio/session-park.list   (# starts a comment)
+The park list is empty unless you fill it. Whitelisted and protected units
+(sound servers, safety watchers, agents, the desktop shell, this session's
+own unit) are never paused.
+
+Pause is the cgroup freezer (systemctl --user freeze/thaw): nothing is stopped
+or killed. Exit codes: 0 ok, 1 a step failed (named on stderr), 2 bad usage.
+"""
+
+# Unit name patterns that are never paused (fnmatch, case-insensitive).
+PROTECTED_UNIT_PATTERNS = (
+    # sound servers and session managers
+    "pipewire*", "*pipewire*", "wireplumber*", "pulseaudio*", "jack*", "jackd*", "a2jmidid*",
+    "rtkit*", "*audio*",
+    # the kit's safety watchers and keepalive
+    "*watch*", "pw-err-watch*", "studio-keepalive*", "omarchy-studio*",
+    "omarchy-memory*", "omarchy-disk*", "*oomd*", "omarchy-sleep-lock*",
+    # agents, the agent board and the room
+    "claude*", "*claude-code*", "codex*", "agy*", "gemini*", "*agent*", "bounty*",
+    "*bounty-board*", "roomctl*",
+    # compositor, shell and desktop session plumbing
+    "hypr*", "uwsm*", "wayland-wm*", "wayland-session*", "omarchy-shell*", "*quickshell*",
+    "waybar*", "mako*", "swayosd*", "walker*", "elephant*", "dbus*", "xdg-*",
+    "*portal*", "at-spi*", "gnome-keyring*", "*keyring*", "*polkit*", "gvfs*",
+    "dconf*", "*fcitx*", "ibus*", "systemd-*", "init.scope", "*.slice", "*.target", "*.socket",
+)
+
+# Process names whose presence inside a unit's cgroup protects the unit.
+PROTECTED_PROCESS_NAMES = (
+    "pipewire", "pipewire-pulse", "wireplumber", "pulseaudio", "jackd",
+    "claude", "codex", "agy", "gemini", "omarchy-agent", "roomctl", "bounty",
+    "pw-err-watch", "omarchy-audio-watch", "studio-keepalive",
+    "hyprland", "Hyprland", "quickshell", "qs", "waybar", "systemd", "fcitx5", "ibus-daemon",
+    # terminal emulators and multiplexers hold the ptys agents write to
+    "ghostty", "foot", "alacritty", "kitty", "wezterm", "wezterm-gui", "konsole",
+    "gnome-terminal-server", "xterm", "tmux", "tmux: server", "screen", "zellij",
+)
+
+# Agent names matched as whole words anywhere in a process's command line
+# (e.g. a desktop agent app whose binary has another name but a data dir named after it).
+PROTECTED_CMDLINE_WORDS = ("claude", "codex", "agy", "antigravity", "gemini")
+
+UNIT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9@._:\\-]*$")
+PAUSABLE_SUFFIXES = (".service", ".scope")
+
+
+class UsageError(Exception):
+    pass
+
+
+class Runner:
+    """Runs `systemctl --user ...`. Tests inject an object with the same run()."""
+
+    def __init__(self, systemctl=None):
+        self.systemctl = systemctl or os.environ.get("OMARCHY_STUDIO_SESSION_SYSTEMCTL") or "systemctl"
+
+    def run(self, args):
+        """args are the words after `systemctl --user`. Returns (rc, stdout, stderr)."""
+        try:
+            p = sp.run([self.systemctl, "--user", *args], capture_output=True, text=True, timeout=20)
+        except FileNotFoundError:
+            return 127, "", f"{self.systemctl}: not found"
+        except sp.TimeoutExpired:
+            return 124, "", f"{self.systemctl}: timed out"
+        return p.returncode, p.stdout, p.stderr
+
+
+# ---------------------------------------------------------------- paths / io
+
+def _xdg(env, key, fallback):
+    val = env.get(key)
+    if val and os.path.isabs(val):
+        return val
+    return os.path.join(env.get("HOME") or os.path.expanduser("~"), fallback)
+
+
+def paths(env):
+    cfg = os.path.join(_xdg(env, "XDG_CONFIG_HOME", ".config"), "omarchy-studio")
+    state = os.path.join(_xdg(env, "XDG_STATE_HOME", os.path.join(".local", "state")), "omarchy-studio")
+    return {
+        "whitelist": os.path.join(cfg, "session-whitelist.json"),
+        "park_list": os.path.join(cfg, "session-park.list"),
+        "state": os.path.join(state, "session.state.json"),
+    }
+
+
+def _now():
+    return datetime.datetime.now().astimezone().replace(microsecond=0).isoformat()
+
+
+def read_boot_id(env):
+    proc = env.get("OMARCHY_STUDIO_SESSION_PROC") or "/proc"
+    try:
+        with open(os.path.join(proc, "sys", "kernel", "random", "boot_id")) as f:
+            return f.read().strip() or None
+    except OSError:
+        return None
+
+
+def _load_json(path):
+    """Returns (data or None when missing). Raises ValueError on a corrupt file."""
+    try:
+        with open(path) as f:
+            text = f.read()
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        raise ValueError(f"cannot read {os.path.basename(path)}: {e.strerror}")
+    try:
+        return json.loads(text, parse_constant=_reject_constant)
+    except ValueError as e:
+        raise ValueError(f"{os.path.basename(path)} is not valid JSON ({e}); fix or remove it")
+
+
+def _reject_constant(val):
+    raise ValueError(f"non RFC 8259 constant {val}")
+
+
+def _atomic_write_json(path, data):
+    d = os.path.dirname(path)
+    os.makedirs(d, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=d)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(data, f, indent=2, sort_keys=True, allow_nan=False)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def normalize_id(raw):
+    if not isinstance(raw, str) or not raw or raw.startswith("-") or not UNIT_RE.match(raw):
+        raise UsageError(f"invalid id {raw!r}: expected a systemd user unit name like example.service")
+    if not raw.endswith(PAUSABLE_SUFFIXES):
+        last = raw.rsplit(".", 1)[-1] if "." in raw else ""
+        if last in ("slice", "target", "socket", "timer", "path", "mount", "device", "swap", "automount"):
+            raise UsageError(f"invalid id {raw!r}: only .service and .scope units can be paused")
+        raw += ".service"
+    return raw
+
+
+def load_whitelist(p):
+    data = _load_json(p["whitelist"])
+    if data is None:
+        return []
+    items = data.get("items") if isinstance(data, dict) else data
+    if not isinstance(items, list):
+        raise ValueError("session-whitelist.json has no items list; fix or remove it")
+    out = []
+    for it in items:
+        try:
+            n = normalize_id(it)
+        except UsageError:
+            continue
+        if n not in out:
+            out.append(n)
+    return out
+
+
+def save_whitelist(p, items):
+    _atomic_write_json(p["whitelist"], {"schema": WHITELIST_SCHEMA, "items": sorted(set(items))})
+
+
+def load_park_list(p):
+    out = []
+    try:
+        with open(p["park_list"]) as f:
+            lines = f.read().splitlines()
+    except FileNotFoundError:
+        return out
+    except OSError:
+        return out
+    for line in lines:
+        word = line.split("#", 1)[0].strip()
+        if not word:
+            continue
+        try:
+            n = normalize_id(word)
+        except UsageError:
+            continue
+        if n not in out:
+            out.append(n)
+    return out
+
+
+def load_state(p):
+    data = _load_json(p["state"])
+    if data is None:
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("paused", []), list):
+        raise ValueError("session.state.json has an unexpected shape; fix or remove it")
+    data.setdefault("paused", [])
+    return data
+
+
+def save_state(p, state):
+    _atomic_write_json(p["state"], state)
+
+
+# ---------------------------------------------------------------- systemd
+
+def unit_info(runner, unit):
+    rc, out, _err = runner.run(["show", "-p", "LoadState", "-p", "ActiveState", "-p", "FreezerState",
+                                "-p", "ControlGroup", "-p", "Description", "--", unit])
+    info = {"LoadState": "", "ActiveState": "", "FreezerState": "", "ControlGroup": "", "Description": ""}
+    if rc != 0:
+        info["LoadState"] = "unknown"
+        return info
+    for line in out.splitlines():
+        k, sep, v = line.partition("=")
+        if sep and k in info:
+            info[k] = v.strip()
+    return info
+
+
+def _self_cgroup(env):
+    proc = env.get("OMARCHY_STUDIO_SESSION_PROC") or "/proc"
+    try:
+        with open(os.path.join(proc, "self", "cgroup")) as f:
+            for line in f:
+                parts = line.strip().split(":", 2)
+                if len(parts) == 3 and parts[0] == "0":
+                    return parts[2]
+    except OSError:
+        pass
+    return None
+
+
+def _cgroup_pids(env, cgroup):
+    root = env.get("OMARCHY_STUDIO_SESSION_CGROUP_ROOT") or "/sys/fs/cgroup"
+    base = os.path.join(root, cgroup.lstrip("/"))
+    pids = []
+    for dirpath, _dirs, files in os.walk(base):
+        if "cgroup.procs" in files:
+            try:
+                with open(os.path.join(dirpath, "cgroup.procs")) as f:
+                    pids.extend(x.strip() for x in f if x.strip().isdigit())
+            except OSError:
+                continue
+    return pids
+
+
+def _proc_names(env, pid):
+    """comm, argv[0..1] basenames, and agent words found anywhere in the command line."""
+    proc = env.get("OMARCHY_STUDIO_SESSION_PROC") or "/proc"
+    names = set()
+    try:
+        with open(os.path.join(proc, pid, "comm")) as f:
+            names.add(f.read().strip())
+    except OSError:
+        pass
+    try:
+        with open(os.path.join(proc, pid, "cmdline"), "rb") as f:
+            argv = [a.decode("utf-8", "replace") for a in f.read().split(b"\0") if a]
+        for a in argv[:2]:
+            names.add(os.path.basename(a))
+        words = set(re.split(r"[^a-z0-9]+", " ".join(argv).lower()))
+        names.update(w for w in PROTECTED_CMDLINE_WORDS if w in words)
+    except OSError:
+        pass
+    return names
+
+
+def protected_reason(unit, info, env):
+    """Returns why `unit` must never be paused, or None."""
+    low = unit.lower()
+    for pat in PROTECTED_UNIT_PATTERNS:
+        if fnmatch.fnmatchcase(low, pat.lower()):
+            return f"protected unit ({pat})"
+    cg = info.get("ControlGroup") or ""
+    mine = _self_cgroup(env)
+    if cg and mine:
+        cgn = cg.rstrip("/")
+        if mine == cgn or mine.startswith(cgn + "/"):
+            return "this session's own unit"
+    if cg:
+        for pid in _cgroup_pids(env, cg):
+            hit = _proc_names(env, pid) & (set(PROTECTED_PROCESS_NAMES) | set(PROTECTED_CMDLINE_WORDS))
+            if hit:
+                return f"runs a protected process ({sorted(hit)[0]})"
+    return None
+
+
+# ---------------------------------------------------------------- commands
+
+def _label(info, unit):
+    d = (info.get("Description") or "").strip()
+    return d if d else unit
+
+
+def _state_kind(state, env):
+    if state is None:
+        return "off"
+    boot = read_boot_id(env)
+    if state.get("boot_id") and boot and state.get("boot_id") != boot:
+        return "stale"
+    return "on"
+
+
+def evaluate_candidates(runner, env, park, whitelist, paused_ids):
+    out = []
+    for unit in park:
+        info = unit_info(runner, unit)
+        item = {"id": unit, "label": _label(info, unit), "active_state": info["ActiveState"] or "unknown",
+                "freezer_state": info["FreezerState"] or "unknown", "eligible": False, "reason": None}
+        prot = protected_reason(unit, info, env)
+        if prot:
+            item["reason"] = prot
+        elif unit in whitelist:
+            item["reason"] = "whitelisted"
+        elif unit in paused_ids:
+            item["reason"] = "already paused"
+        elif info["LoadState"] in ("not-found", "unknown", ""):
+            item["reason"] = "unit not found"
+        elif info["ActiveState"] != "active":
+            item["reason"] = f"not running ({info['ActiveState'] or 'unknown'})"
+        elif info["FreezerState"] not in ("running", ""):
+            item["reason"] = f"freezer state {info['FreezerState']} (not paused by this tool)"
+        else:
+            item["eligible"] = True
+        out.append(item)
+    return out
+
+
+def cmd_status(runner, env, p):
+    state = load_state(p)
+    whitelist = load_whitelist(p)
+    park = load_park_list(p)
+    kind = _state_kind(state, env)
+    paused = []
+    for e in (state or {}).get("paused", []):
+        unit = e.get("id")
+        if not isinstance(unit, str):
+            continue
+        info = unit_info(runner, unit) if kind == "on" else {}
+        paused.append({"id": unit, "label": _label(info, unit), "since": e.get("since"),
+                       "active_state": info.get("ActiveState") or "unknown",
+                       "freezer_state": info.get("FreezerState") or "unknown"})
+    paused_ids = [x["id"] for x in paused]
+    wl = []
+    for unit in whitelist:
+        wl.append({"id": unit, "label": unit})
+    cands = evaluate_candidates(runner, env, park, whitelist, paused_ids)
+    return 0, {
+        "schema": SCHEMA, "command": "status", "ok": True, "state": kind,
+        "since": (state or {}).get("since"), "paused": paused, "whitelisted": wl, "candidates": cands,
+    }
+
+
+def _result(command, dry_run):
+    return {"schema": SCHEMA, "command": command, "ok": True, "dry_run": dry_run,
+            "paused": [], "unpaused": [], "skipped": [], "failed": [], "whitelisted": []}
+
+
+def _new_state(env):
+    return {"schema": STATE_SCHEMA, "since": _now(), "boot_id": read_boot_id(env), "paused": []}
+
+
+def cmd_on(runner, env, p, dry_run):
+    res = _result("on", dry_run)
+    state = load_state(p)
+    whitelist = load_whitelist(p)
+    park = load_park_list(p)
+    if state is not None and _state_kind(state, env) == "stale":
+        # frozen cgroups do not outlive a reboot: old entries mean nothing now
+        state = None
+    paused_ids = [e.get("id") for e in (state or {}).get("paused", [])]
+    cands = evaluate_candidates(runner, env, park, whitelist, paused_ids)
+    if not park:
+        res["skipped"].append({"id": None, "reason": "park list is empty: nothing opted in to pause"})
+    if state is None:
+        state = _new_state(env)
+    if not dry_run:
+        save_state(p, state)  # the session is on even when nothing is eligible
+    for c in cands:
+        if not c["eligible"]:
+            res["skipped"].append({"id": c["id"], "reason": c["reason"]})
+            continue
+        unit = c["id"]
+        # re-check at the apply point: the unit may have changed since listing
+        info = unit_info(runner, unit)
+        prot = protected_reason(unit, info, env)
+        if prot:
+            res["skipped"].append({"id": unit, "reason": prot})
+            continue
+        if dry_run:
+            res["paused"].append(unit)
+            continue
+        entry = {"id": unit, "since": _now(), "method": "freeze"}
+        state["paused"].append(entry)
+        save_state(p, state)  # record before the change
+        rc, _out, err = runner.run(["freeze", "--", unit])
+        if rc != 0:
+            msg = (err.strip() or f"systemctl freeze exit {rc}")[:300]
+            # Drop the record only when the unit is provably not frozen. After a timeout
+            # or with the freeze state unknown, keep it so `off`/`unpause` can thaw it.
+            after = unit_info(runner, unit)["FreezerState"]
+            if rc != 124 and after == "running":
+                state["paused"] = [e for e in state["paused"] if e is not entry]
+                save_state(p, state)
+            else:
+                msg += f" (freezer state now {after or 'unknown'}; kept in state so off can resume it)"
+            res["failed"].append({"id": unit, "error": msg})
+            continue
+        res["paused"].append(unit)
+    res["ok"] = not res["failed"]
+    return (0 if res["ok"] else 1), res
+
+
+def _thaw_entry(runner, unit):
+    """Returns (ok, note)."""
+    rc, _out, err = runner.run(["thaw", "--", unit])
+    if rc == 0:
+        return True, None
+    info = unit_info(runner, unit)
+    if info["LoadState"] == "not-found" or info["ActiveState"] in ("inactive", "failed"):
+        return True, f"unit is {info['ActiveState'] or info['LoadState']}: nothing left to resume"
+    return False, (err.strip() or f"systemctl thaw exit {rc}")[:300]
+
+
+def _unpause_ids(runner, env, p, state, ids, res, dry_run):
+    """Resumes the recorded entries in ids. Updates and saves state unless dry_run."""
+    stale = _state_kind(state, env) == "stale"
+    for unit in ids:
+        if dry_run:
+            res["unpaused"].append(unit)
+            continue
+        if stale:
+            ok, note = True, "stale session (rebooted since pause): nothing left to resume"
+        else:
+            ok, note = _thaw_entry(runner, unit)
+        if ok:
+            state["paused"] = [e for e in state["paused"] if e.get("id") != unit]
+            save_state(p, state)
+            res["unpaused"].append(unit)
+            if note:
+                res["skipped"].append({"id": unit, "reason": note})
+        else:
+            res["failed"].append({"id": unit, "error": note})
+
+
+def cmd_off(runner, env, p, dry_run):
+    res = _result("off", dry_run)
+    state = load_state(p)
+    if state is None:
+        res["skipped"].append({"id": None, "reason": "no session is on"})
+        return 0, res
+    ids = [e.get("id") for e in reversed(state["paused"]) if isinstance(e.get("id"), str)]
+    _unpause_ids(runner, env, p, state, ids, res, dry_run)
+    res["ok"] = not res["failed"]
+    if res["ok"] and not dry_run:
+        try:
+            os.remove(p["state"])
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            res["ok"] = False
+            res["failed"].append({"id": None, "error": f"cannot remove state file: {e.strerror}"})
+    return (0 if res["ok"] else 1), res
+
+
+def cmd_unpause(runner, env, p, unit, dry_run):
+    res = _result("unpause", dry_run)
+    state = load_state(p)
+    recorded = state is not None and any(e.get("id") == unit for e in state["paused"])
+    if not recorded:
+        res["skipped"].append({"id": unit, "reason": "not paused by this tool"})
+        return 0, res
+    _unpause_ids(runner, env, p, state, [unit], res, dry_run)
+    res["ok"] = not res["failed"]
+    return (0 if res["ok"] else 1), res
+
+
+def cmd_whitelist(runner, env, p, action, unit, dry_run):
+    res = _result(f"whitelist {action}", dry_run)
+    items = load_whitelist(p)
+    if action == "list":
+        res["whitelisted"] = items
+        return 0, res
+    if action == "add":
+        if unit not in items:
+            items.append(unit)
+            if not dry_run:
+                save_whitelist(p, items)
+        state = load_state(p)
+        if state is not None and any(e.get("id") == unit for e in state["paused"]):
+            _unpause_ids(runner, env, p, state, [unit], res, dry_run)
+    else:  # remove
+        if unit in items:
+            items = [x for x in items if x != unit]
+            if not dry_run:
+                save_whitelist(p, items)
+        else:
+            res["skipped"].append({"id": unit, "reason": "not whitelisted"})
+    res["whitelisted"] = sorted(set(items))
+    res["ok"] = not res["failed"]
+    return (0 if res["ok"] else 1), res
+
+
+# ---------------------------------------------------------------- cli
+
+def parse_args(argv):
+    opts = {"json": False, "dry_run": False, "help": False}
+    pos = []
+    only_pos = False
+    for a in argv:
+        if not only_pos and a == "--":
+            only_pos = True
+        elif not only_pos and a in ("-h", "--help"):
+            opts["help"] = True
+        elif not only_pos and a == "--json":
+            opts["json"] = True
+        elif not only_pos and a == "--dry-run":
+            opts["dry_run"] = True
+        elif not only_pos and a.startswith("-"):
+            raise UsageError(f"unknown option: {a}")
+        else:
+            pos.append(a)
+    return opts, pos
+
+
+def _print_text(out, res):
+    cmd = res.get("command")
+    if cmd == "status":
+        print(f"session: {res['state']}" + (f" since {res['since']}" if res.get("since") else ""), file=out)
+        print(f"paused ({len(res['paused'])}):", file=out)
+        for x in res["paused"]:
+            print(f"  {x['id']}  [{x['freezer_state']}]  {x['label'] if x['label'] != x['id'] else ''}".rstrip(), file=out)
+        print(f"whitelisted, never paused ({len(res['whitelisted'])}):", file=out)
+        for x in res["whitelisted"]:
+            print(f"  {x['id']}", file=out)
+        print(f"candidates ({len(res['candidates'])}):", file=out)
+        for x in res["candidates"]:
+            tag = "eligible" if x["eligible"] else f"skip: {x['reason']}"
+            print(f"  {x['id']}  [{x['active_state']}/{x['freezer_state']}]  {tag}", file=out)
+        if not res["candidates"]:
+            print("  (none: list units in ~/.config/omarchy-studio/session-park.list to opt in)", file=out)
+        return
+    pre = "would " if res.get("dry_run") else ""
+    for u in res["paused"]:
+        print(f"{pre}pause {u}", file=out)
+    for u in res["unpaused"]:
+        print(f"{pre}unpause {u}", file=out)
+    for s in res["skipped"]:
+        print(f"skip {s['id']}: {s['reason']}" if s["id"] else s["reason"], file=out)
+    if cmd.startswith("whitelist"):
+        print(f"whitelisted ({len(res['whitelisted'])}):", file=out)
+        for u in res["whitelisted"]:
+            print(f"  {u}", file=out)
+    if res["failed"]:
+        print("FAILED:", file=out)
+        for f in res["failed"]:
+            print(f"  {f['id'] or '-'}: {f['error']}", file=out)
+    elif cmd not in ("whitelist list",):
+        print(f"{cmd}: {'dry run, nothing changed' if res.get('dry_run') else 'ok'}", file=out)
+
+
+def main(argv=None, runner=None, env=None, out=None, err=None):
+    argv = sys.argv[1:] if argv is None else list(argv)
+    env = os.environ if env is None else env
+    out = out or sys.stdout
+    err = err or sys.stderr
+    try:
+        opts, pos = parse_args(argv)
+    except UsageError as e:
+        print(f"omarchy-studio-session: {e}", file=err)
+        print(USAGE, file=err, end="")
+        return 2
+    if opts["help"]:
+        print(USAGE, file=out, end="")
+        return 0
+    runner = runner or Runner(env.get("OMARCHY_STUDIO_SESSION_SYSTEMCTL"))
+    p = paths(env)
+    try:
+        if not pos:
+            raise UsageError("missing command")
+        cmd, rest = pos[0], pos[1:]
+        if cmd == "status":
+            if rest:
+                raise UsageError("status takes no arguments")
+            rc, res = cmd_status(runner, env, p)
+        elif cmd in ("on", "off"):
+            if rest:
+                raise UsageError(f"{cmd} takes no arguments")
+            rc, res = (cmd_on if cmd == "on" else cmd_off)(runner, env, p, opts["dry_run"])
+        elif cmd == "unpause":
+            if len(rest) != 1:
+                raise UsageError("usage: unpause <id>")
+            rc, res = cmd_unpause(runner, env, p, normalize_id(rest[0]), opts["dry_run"])
+        elif cmd == "whitelist":
+            if not rest or rest[0] not in ("list", "add", "remove"):
+                raise UsageError("usage: whitelist list|add <id>|remove <id>")
+            action = rest[0]
+            if action == "list":
+                if len(rest) != 1:
+                    raise UsageError("whitelist list takes no arguments")
+                unit = None
+            else:
+                if len(rest) != 2:
+                    raise UsageError(f"usage: whitelist {action} <id>")
+                unit = normalize_id(rest[1])
+            rc, res = cmd_whitelist(runner, env, p, action, unit, opts["dry_run"])
+        else:
+            raise UsageError(f"unknown command: {cmd}")
+    except UsageError as e:
+        print(f"omarchy-studio-session: {e}", file=err)
+        print(USAGE, file=err, end="")
+        return 2
+    except (ValueError, OSError) as e:
+        msg = str(e) if isinstance(e, ValueError) else f"{e.strerror or e}"
+        if opts["json"]:
+            print(json.dumps({"schema": SCHEMA, "ok": False, "error": msg}, allow_nan=False), file=out)
+        print(f"omarchy-studio-session: {msg}", file=err)
+        return 1
+    if opts["json"]:
+        print(json.dumps(res, indent=2, sort_keys=True, allow_nan=False), file=out)
+    else:
+        _print_text(out, res)
+    for f in res.get("failed", []):
+        print(f"omarchy-studio-session: failed {f['id'] or '-'}: {f['error']} (left in state for a retry)", file=err)
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())
