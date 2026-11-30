@@ -1,0 +1,753 @@
+#!/usr/bin/env python3
+"""plugin-compat-db: local SQLite plugin compatibility database and pre-switch grader.
+
+Keeps a local record of how each plugin behaves under each Wine / yabridge runtime
+version, so a runtime switch can be graded before it is made.
+
+Hard safety guarantees:
+- NEVER launches Wine or any Windows host executable.
+- NEVER loads, dlopens, or instantiates any plugin.
+- Plays NO audio and touches NO audio device or PipeWire graph.
+- Runs NO other program: inventory data comes in as JSON (a file or stdin).
+- Writes only its own database (and the HTML page export-html is asked to write).
+  grade, diff and export-html open the database read-only and never create it.
+"""
+import datetime
+import html
+import json
+import os
+import re
+import sqlite3
+import sys
+
+SCHEMA = "omarchy-studio.plugin-compat-db.v1"
+INVENTORY_SCHEMA = "omarchy-studio.plugin-inventory.v1"
+DB_VERSION = 1
+
+GRADES = ("green", "amber", "red")
+GRADE_RANK = {"green": 0, "amber": 1, "red": 2}
+CHECKS = ("loads", "draws", "clicks", "keys", "audio")
+
+USAGE = """usage: plugin-compat-db [--json] [--db PATH] COMMAND [options]
+
+Local plugin compatibility database and pre-switch grader. Read-only toward the
+system: never launches Wine, never loads a plugin, plays no audio.
+
+commands:
+  init                          create the database (no-op when it exists)
+  import-inventory [--file PATH]
+                                import one `plugin-inventory --json` report as an
+                                inventory snapshot (reads stdin when --file is
+                                absent or PATH is '-')
+  record --plugin ID --runtime VER --grade green|amber|red
+         [--loads] [--draws] [--clicks] [--keys] [--audio]
+         [--license STATE] [--note TEXT]
+                                record one test result; the newest record for a
+                                plugin and runtime is its current grade
+  grade [--runtime VER]         green/amber/red/untested summary and breakdown
+  diff VER1 VER2                grade changes from runtime VER1 to VER2
+                                (regressions, improvements, unchanged, only in one)
+  export-html --out PATH        write a self-contained local HTML status page
+                                (diffs each runtime against the one recorded before it)
+
+options:
+  -h, --help                    print this usage and exit (touches nothing)
+  --json                        strict RFC 8259 JSON output (any command)
+  --db PATH                     database file (default:
+                                $XDG_DATA_HOME/omarchy-studio/plugin-compat.db,
+                                XDG_DATA_HOME defaults to ~/.local/share)
+
+Plugin IDs are opaque labels you choose (plugin-inventory never emits names).
+"untested" = plugins in the newest inventory snapshot (totals.all: native +
+bridged) minus distinct graded plugin IDs, never below 0.
+
+exit codes: 0 ok, 1 runtime error (bad input file, missing database, I/O),
+2 usage error (unknown flag or command, bad or missing value).
+"""
+
+_ID_RE = re.compile(r"^[^\x00-\x1f\x7f]{1,200}$")
+_RUNTIME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+:~-]{0,63}$")
+_LICENSE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
+_NOTE_MAX = 2000
+
+
+class UsageError(Exception):
+    pass
+
+
+class RunError(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- paths / db
+
+
+def default_db_path(env=None):
+    env = os.environ if env is None else env
+    base = env.get("XDG_DATA_HOME") or ""
+    if not base or not os.path.isabs(base):
+        home = env.get("HOME") or os.path.expanduser("~")
+        base = os.path.join(home, ".local", "share")
+    return os.path.join(base, "omarchy-studio", "plugin-compat.db")
+
+
+_DDL = (
+    "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+    """CREATE TABLE IF NOT EXISTS inventory_snapshots (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        imported_at TEXT NOT NULL,
+        total_native INTEGER NOT NULL,
+        total_bridged INTEGER NOT NULL,
+        total_all INTEGER NOT NULL,
+        report_json TEXT NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS results (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        plugin TEXT NOT NULL,
+        runtime TEXT NOT NULL,
+        grade TEXT NOT NULL CHECK (grade IN ('green','amber','red')),
+        loads INTEGER NOT NULL DEFAULT 0,
+        draws INTEGER NOT NULL DEFAULT 0,
+        clicks INTEGER NOT NULL DEFAULT 0,
+        keys INTEGER NOT NULL DEFAULT 0,
+        audio INTEGER NOT NULL DEFAULT 0,
+        license TEXT,
+        note TEXT,
+        recorded_at TEXT NOT NULL)""",
+    "CREATE INDEX IF NOT EXISTS results_pr ON results (plugin, runtime, id)",
+)
+
+
+def _now():
+    return datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat()
+
+
+def open_rw(path):
+    """Open (creating when needed) the database for writing and ensure the schema."""
+    d = os.path.dirname(path)
+    try:
+        if d:
+            os.makedirs(d, exist_ok=True)
+        created = not os.path.exists(path)
+        con = sqlite3.connect(path)
+        with con:
+            for stmt in _DDL:
+                con.execute(stmt)
+            row = con.execute("SELECT value FROM meta WHERE key='db_version'").fetchone()
+            if row is None:
+                con.execute("INSERT INTO meta (key, value) VALUES ('db_version', ?)", (str(DB_VERSION),))
+                con.execute("INSERT INTO meta (key, value) VALUES ('created_at', ?)", (_now(),))
+            elif row[0] != str(DB_VERSION):
+                con.close()
+                raise RunError(f"database version {row[0]} is not supported (expected {DB_VERSION})")
+    except (OSError, sqlite3.Error) as exc:
+        raise RunError(f"cannot open database for writing: {exc}") from None
+    return con, created
+
+
+def open_ro(path):
+    """Open an existing database read-only. Returns None when it does not exist."""
+    if not os.path.exists(path):
+        return None
+    try:
+        con = sqlite3.connect(f"file:{_uri_quote(path)}?mode=ro", uri=True)
+        row = con.execute("SELECT value FROM meta WHERE key='db_version'").fetchone()
+    except sqlite3.Error as exc:
+        raise RunError(f"cannot read database: {exc}") from None
+    if row is None or row[0] != str(DB_VERSION):
+        con.close()
+        raise RunError("not a plugin-compat-db database (or unsupported version)")
+    return con
+
+
+def _uri_quote(path):
+    from urllib.parse import quote
+    return quote(os.path.abspath(path), safe="/")
+
+
+# ---------------------------------------------------------------- data access
+
+
+def current_results(con, runtime=None):
+    """Newest result per (plugin, runtime), by insertion order (id), not timestamp."""
+    sql = (
+        "SELECT r.plugin, r.runtime, r.grade, r.loads, r.draws, r.clicks, r.keys, r.audio, "
+        "r.license, r.note, r.recorded_at, r.id FROM results r "
+        "JOIN (SELECT MAX(id) AS mid FROM results GROUP BY plugin, runtime) m ON r.id = m.mid"
+    )
+    args = ()
+    if runtime is not None:
+        sql += " WHERE r.runtime = ?"
+        args = (runtime,)
+    sql += " ORDER BY r.plugin, r.runtime"
+    out = []
+    for row in con.execute(sql, args):
+        out.append({
+            "plugin": row[0],
+            "runtime": row[1],
+            "grade": row[2],
+            "checks": {c: bool(row[3 + i]) for i, c in enumerate(CHECKS)},
+            "license": row[8],
+            "note": row[9],
+            "recorded_at": row[10],
+            "id": row[11],
+        })
+    return out
+
+
+def latest_inventory(con):
+    row = con.execute(
+        "SELECT id, imported_at, total_native, total_bridged, total_all FROM inventory_snapshots "
+        "ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    if row is None:
+        return None
+    count = con.execute("SELECT COUNT(*) FROM inventory_snapshots").fetchone()[0]
+    return {
+        "snapshot_id": row[0],
+        "imported_at": row[1],
+        "native": row[2],
+        "bridged": row[3],
+        "all": row[4],
+        "snapshots": count,
+    }
+
+
+def runtimes(con):
+    """Runtimes in the order they were first recorded (version strings do not sort reliably)."""
+    return [r[0] for r in con.execute("SELECT runtime FROM results GROUP BY runtime ORDER BY MIN(id)")]
+
+
+# ---------------------------------------------------------------- grading
+
+
+def _empty_counts():
+    return {g: 0 for g in GRADES}
+
+
+def build_grade(con, runtime=None):
+    """Grade summary. Per plugin, the overall grade is the newest record across runtimes
+    (or within --runtime). untested = inventory total minus distinct graded plugins."""
+    if con is None:
+        cur, inv, rts = [], None, []
+    else:
+        cur, inv, rts = current_results(con, runtime), latest_inventory(con), runtimes(con)
+
+    by_plugin = {}
+    for r in cur:
+        prev = by_plugin.get(r["plugin"])
+        if prev is None or r["id"] > prev["id"]:
+            by_plugin[r["plugin"]] = r
+    summary = _empty_counts()
+    for r in by_plugin.values():
+        summary[r["grade"]] += 1
+    graded = len(by_plugin)
+    inv_total = inv["all"] if inv else None
+    untested = max(0, inv_total - graded) if inv_total is not None else None
+    summary["untested"] = untested
+
+    by_runtime = {}
+    failing = {}
+    for r in cur:
+        rt = by_runtime.setdefault(r["runtime"], _empty_counts())
+        rt[r["grade"]] += 1
+        f = failing.setdefault(r["runtime"], {c: 0 for c in CHECKS})
+        for c in CHECKS:
+            if not r["checks"][c]:
+                f[c] += 1
+    by_license = {}
+    for r in by_plugin.values():
+        key = r["license"] or "unrecorded"
+        by_license[key] = by_license.get(key, 0) + 1
+
+    return {
+        "schema": SCHEMA,
+        "command": "grade",
+        "database_present": con is not None,
+        "runtime_filter": runtime,
+        "known_runtimes": rts,
+        "inventory": inv,
+        "untested_basis": "inventory totals.all (native + bridged) minus graded plugin IDs, floor 0; null without an inventory snapshot",
+        "graded_plugins": graded,
+        "summary": summary,
+        "by_runtime": {k: by_runtime[k] for k in rts if k in by_runtime},
+        "failing_checks_by_runtime": {k: failing[k] for k in rts if k in failing},
+        "by_license": dict(sorted(by_license.items())),
+        "plugins": [
+            {k: r[k] for k in ("plugin", "runtime", "grade", "checks", "license", "note", "recorded_at")}
+            for r in sorted(by_plugin.values(), key=lambda x: x["plugin"])
+        ],
+    }
+
+
+def build_diff(con, v1, v2):
+    a = {r["plugin"]: r for r in current_results(con, v1)} if con else {}
+    b = {r["plugin"]: r for r in current_results(con, v2)} if con else {}
+    regressions, improvements, unchanged, only_v1, only_v2 = [], [], [], [], []
+    for p in sorted(set(a) | set(b)):
+        ra, rb = a.get(p), b.get(p)
+        if ra is None:
+            only_v2.append({"plugin": p, "grade": rb["grade"]})
+            continue
+        if rb is None:
+            only_v1.append({"plugin": p, "grade": ra["grade"]})
+            continue
+        lost = [c for c in CHECKS if ra["checks"][c] and not rb["checks"][c]]
+        gained = [c for c in CHECKS if not ra["checks"][c] and rb["checks"][c]]
+        entry = {"plugin": p, "from": ra["grade"], "to": rb["grade"],
+                 "checks_lost": lost, "checks_gained": gained}
+        da, db = GRADE_RANK[ra["grade"]], GRADE_RANK[rb["grade"]]
+        if db > da:
+            regressions.append(entry)
+        elif db < da:
+            improvements.append(entry)
+        else:
+            unchanged.append(entry)
+    return {
+        "schema": SCHEMA,
+        "command": "diff",
+        "database_present": con is not None,
+        "from_runtime": v1,
+        "to_runtime": v2,
+        "from_tested": len(a),
+        "to_tested": len(b),
+        "counts": {
+            "regressions": len(regressions),
+            "improvements": len(improvements),
+            "unchanged": len(unchanged),
+            "only_in_from": len(only_v1),
+            "only_in_to": len(only_v2),
+            "unchanged_with_lost_checks": sum(1 for e in unchanged if e["checks_lost"]),
+        },
+        "regressions": regressions,
+        "improvements": improvements,
+        "unchanged": unchanged,
+        "only_in_from": only_v1,
+        "only_in_to": only_v2,
+    }
+
+
+# ---------------------------------------------------------------- inventory import
+
+
+def _reject_constant(val):
+    raise ValueError(f"non-RFC-8259 JSON constant: {val}")
+
+
+def _nonneg_int(d, key, where):
+    v = d.get(key) if isinstance(d, dict) else None
+    if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+        raise RunError(f"inventory: {where}.{key} must be a non-negative integer")
+    return v
+
+
+def parse_inventory(text):
+    try:
+        rep = json.loads(text, parse_constant=_reject_constant)
+    except ValueError as exc:
+        raise RunError(f"inventory: not valid strict JSON: {exc}") from None
+    if not isinstance(rep, dict):
+        raise RunError("inventory: top level must be a JSON object")
+    if rep.get("schema") != INVENTORY_SCHEMA:
+        raise RunError(f"inventory: schema must be {INVENTORY_SCHEMA!r}, got {rep.get('schema')!r}")
+    totals = rep.get("totals")
+    if not isinstance(totals, dict):
+        raise RunError("inventory: totals must be an object")
+    n = _nonneg_int(totals, "native", "totals")
+    b = _nonneg_int(totals, "bridged", "totals")
+    a = _nonneg_int(totals, "all", "totals")
+    if a != n + b:
+        raise RunError("inventory: totals.all must equal totals.native + totals.bridged")
+    for sect in ("native", "yabridge"):
+        if not isinstance(rep.get(sect), dict):
+            raise RunError(f"inventory: {sect} must be an object")
+    if _nonneg_int(rep["native"], "total", "native") != n:
+        raise RunError("inventory: native.total does not match totals.native")
+    if _nonneg_int(rep["yabridge"], "total", "yabridge") != b:
+        raise RunError("inventory: yabridge.total does not match totals.bridged")
+    return rep, n, b, a
+
+
+def read_inventory_source(path):
+    try:
+        if path is None or path == "-":
+            return sys.stdin.read()
+        with open(path, encoding="utf-8") as fh:
+            return fh.read()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise RunError(f"cannot read inventory: {exc}") from None
+
+
+# ---------------------------------------------------------------- html
+
+
+_CSS = """
+body{font:14px/1.45 system-ui,sans-serif;margin:2em;background:#111;color:#ddd}
+h1{font-size:1.4em}h2{font-size:1.1em;margin-top:2em}
+table{border-collapse:collapse;margin:.5em 0}
+th,td{border:1px solid #333;padding:.25em .6em;text-align:left}
+th{background:#1c1c1c}
+.green{color:#4c4}.amber{color:#e3a400}.red{color:#e44}.untested{color:#888}
+.g{font-weight:bold}.muted{color:#888}
+"""
+
+
+def _e(v):
+    return html.escape("" if v is None else str(v), quote=True)
+
+
+def build_html(grade, diffs):
+    s = grade["summary"]
+    untested = "n/a" if s["untested"] is None else s["untested"]
+    out = [
+        "<!DOCTYPE html>",
+        '<html lang="en"><head><meta charset="utf-8">',
+        "<title>Plugin compatibility status</title>",
+        f"<style>{_CSS}</style></head><body>",
+        "<h1>Plugin compatibility status</h1>",
+        f'<p class="muted">Generated {_e(_now())} by plugin-compat-db (local, read-only; '
+        "no Wine run, no plugin loaded).</p>",
+        "<h2>Summary</h2><table><tr><th>green</th><th>amber</th><th>red</th><th>untested</th></tr>",
+        f'<tr><td class="green g">{s["green"]}</td><td class="amber g">{s["amber"]}</td>'
+        f'<td class="red g">{s["red"]}</td><td class="untested g">{_e(untested)}</td></tr></table>',
+    ]
+    inv = grade["inventory"]
+    if inv:
+        out.append(
+            f'<p class="muted">Inventory snapshot {inv["snapshot_id"]} ({_e(inv["imported_at"])}): '
+            f'{inv["all"]} plugins (native {inv["native"]}, bridged {inv["bridged"]}).</p>'
+        )
+    else:
+        out.append('<p class="muted">No inventory snapshot imported: untested count unknown.</p>')
+
+    out.append("<h2>By runtime</h2>")
+    if grade["by_runtime"]:
+        out.append("<table><tr><th>runtime</th><th>green</th><th>amber</th><th>red</th>"
+                   + "".join(f"<th>fails {c}</th>" for c in CHECKS) + "</tr>")
+        for rt, c in grade["by_runtime"].items():
+            f = grade["failing_checks_by_runtime"][rt]
+            out.append(
+                f"<tr><td>{_e(rt)}</td><td>{c['green']}</td><td>{c['amber']}</td><td>{c['red']}</td>"
+                + "".join(f"<td>{f[k]}</td>" for k in CHECKS) + "</tr>"
+            )
+        out.append("</table>")
+    else:
+        out.append('<p class="muted">No results recorded.</p>')
+
+    out.append("<h2>Plugins (current grade)</h2>")
+    if grade["plugins"]:
+        out.append("<table><tr><th>plugin</th><th>grade</th><th>runtime</th>"
+                   + "".join(f"<th>{c}</th>" for c in CHECKS)
+                   + "<th>license</th><th>note</th><th>recorded</th></tr>")
+        for p in grade["plugins"]:
+            out.append(
+                f"<tr><td>{_e(p['plugin'])}</td><td class=\"{_e(p['grade'])} g\">{_e(p['grade'])}</td>"
+                f"<td>{_e(p['runtime'])}</td>"
+                + "".join(f"<td>{'yes' if p['checks'][c] else 'no'}</td>" for c in CHECKS)
+                + f"<td>{_e(p['license'])}</td><td>{_e(p['note'])}</td><td>{_e(p['recorded_at'])}</td></tr>"
+            )
+        out.append("</table>")
+
+    for d in diffs:
+        c = d["counts"]
+        out.append(
+            f"<h2>{_e(d['from_runtime'])} to {_e(d['to_runtime'])}</h2>"
+            f"<p>regressions <span class=\"red g\">{c['regressions']}</span>, "
+            f"improvements <span class=\"green g\">{c['improvements']}</span>, "
+            f"unchanged {c['unchanged']}, only in {_e(d['from_runtime'])} {c['only_in_from']}, "
+            f"only in {_e(d['to_runtime'])} {c['only_in_to']}</p>"
+        )
+        rows = [("regression", e) for e in d["regressions"]] + [("improvement", e) for e in d["improvements"]]
+        if rows:
+            out.append("<table><tr><th>change</th><th>plugin</th><th>from</th><th>to</th><th>checks lost</th></tr>")
+            for kind, e in rows:
+                out.append(
+                    f"<tr><td>{kind}</td><td>{_e(e['plugin'])}</td>"
+                    f"<td class=\"{_e(e['from'])}\">{_e(e['from'])}</td>"
+                    f"<td class=\"{_e(e['to'])}\">{_e(e['to'])}</td>"
+                    f"<td>{_e(', '.join(e['checks_lost']) or '-')}</td></tr>"
+                )
+            out.append("</table>")
+    out.append("</body></html>")
+    return "\n".join(out) + "\n"
+
+
+def write_atomic(path, text):
+    d = os.path.dirname(os.path.abspath(path))
+    if not os.path.isdir(d):
+        raise RunError("export-html: output directory does not exist")
+    if os.path.isdir(path):
+        raise RunError("export-html: --out is a directory")
+    tmp = os.path.join(d, f".{os.path.basename(path)}.tmp-{os.getpid()}")
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp, path)
+    except OSError as exc:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise RunError(f"export-html: cannot write output: {exc}") from None
+
+
+# ---------------------------------------------------------------- text output
+
+
+def text_grade(g):
+    s = g["summary"]
+    un = "unknown (no inventory imported)" if s["untested"] is None else str(s["untested"])
+    lines = ["plugin-compat-db grade (read-only: no Wine, no plugin loading, no audio)"]
+    if not g["database_present"]:
+        lines.append("database: not initialized (run `plugin-compat-db init`)")
+    if g["runtime_filter"]:
+        lines.append(f"runtime filter: {g['runtime_filter']}")
+    lines.append(f"green: {s['green']}  amber: {s['amber']}  red: {s['red']}  untested: {un}")
+    inv = g["inventory"]
+    if inv:
+        lines.append(f"inventory: {inv['all']} plugins (native {inv['native']}, bridged {inv['bridged']}), "
+                     f"snapshot {inv['snapshot_id']} at {inv['imported_at']}")
+    if g["by_runtime"]:
+        lines.append("by runtime:")
+        for rt, c in g["by_runtime"].items():
+            f = g["failing_checks_by_runtime"][rt]
+            fails = ", ".join(f"{k}={v}" for k, v in f.items() if v) or "none"
+            lines.append(f"  {rt}: green={c['green']} amber={c['amber']} red={c['red']} (failing checks: {fails})")
+    if g["by_license"]:
+        lines.append("license: " + ", ".join(f"{k}={v}" for k, v in g["by_license"].items()))
+    return "\n".join(lines) + "\n"
+
+
+def text_diff(d):
+    c = d["counts"]
+    lines = [
+        f"plugin-compat-db diff {d['from_runtime']} -> {d['to_runtime']}",
+        f"tested: {d['from_tested']} in {d['from_runtime']}, {d['to_tested']} in {d['to_runtime']}",
+        f"regressions: {c['regressions']}  improvements: {c['improvements']}  unchanged: {c['unchanged']}  "
+        f"only in {d['from_runtime']}: {c['only_in_from']}  only in {d['to_runtime']}: {c['only_in_to']}",
+    ]
+    if not d["database_present"]:
+        lines.insert(1, "database: not initialized (run `plugin-compat-db init`)")
+    for label, key in (("REGRESSION", "regressions"), ("improved", "improvements")):
+        for e in d[key]:
+            extra = f" (lost: {', '.join(e['checks_lost'])})" if e["checks_lost"] else ""
+            lines.append(f"  {label}: {e['plugin']}: {e['from']} -> {e['to']}{extra}")
+    for e in d["unchanged"]:
+        if e["checks_lost"]:
+            lines.append(f"  same grade, lost checks: {e['plugin']}: {', '.join(e['checks_lost'])}")
+    return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------- argv
+
+
+def _take(argv, i, flag):
+    if i + 1 >= len(argv) or argv[i + 1] == "":
+        raise UsageError(f"{flag} requires a value")
+    return argv[i + 1]
+
+
+def parse_args(argv):
+    """Returns ('help', None) or ('ok', opts). Raises UsageError."""
+    if any(a in ("-h", "--help") for a in argv):
+        return "help", None
+    opts = {"json": False, "db": None, "cmd": None, "pos": [], "flags": {}}
+    i = 0
+    rest = []
+    while i < len(argv):
+        a = argv[i]
+        if a == "--json":
+            opts["json"] = True
+            i += 1
+        elif a == "--db":
+            opts["db"] = _take(argv, i, a)
+            i += 2
+        elif a.startswith("--db="):
+            opts["db"] = a[5:]
+            if not opts["db"]:
+                raise UsageError("--db requires a value")
+            i += 1
+        else:
+            rest.append(a)
+            i += 1
+    if not rest:
+        raise UsageError("missing command")
+    cmd, args = rest[0], rest[1:]
+    if cmd.startswith("-"):
+        raise UsageError(f"unknown option: {cmd}")
+    opts["cmd"] = cmd
+    f = opts["flags"]
+    value_flags = {
+        "import-inventory": ("--file",),
+        "record": ("--plugin", "--runtime", "--grade", "--license", "--note"),
+        "grade": ("--runtime",),
+        "diff": (),
+        "export-html": ("--out",),
+        "init": (),
+    }
+    bool_flags = {"record": tuple(f"--{c}" for c in CHECKS)}
+    if cmd not in value_flags:
+        raise UsageError(f"unknown command: {cmd}")
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in value_flags[cmd]:
+            if a in f:
+                raise UsageError(f"{a} given twice")
+            f[a] = _take(args, i, a)
+            i += 2
+        elif a in bool_flags.get(cmd, ()):
+            f[a] = True
+            i += 1
+        elif a.startswith("-") and a != "-":
+            raise UsageError(f"unknown option for {cmd}: {a}")
+        else:
+            opts["pos"].append(a)
+            i += 1
+
+    pos = opts["pos"]
+    if cmd == "diff":
+        if len(pos) != 2:
+            raise UsageError("diff needs exactly two runtime versions: diff VER1 VER2")
+        for v in pos:
+            if not _RUNTIME_RE.match(v):
+                raise UsageError(f"invalid runtime version: {v!r}")
+    elif pos:
+        raise UsageError(f"unexpected argument for {cmd}: {pos[0]}")
+    if cmd == "record":
+        for req in ("--plugin", "--runtime", "--grade"):
+            if req not in f:
+                raise UsageError(f"record requires {req}")
+        if f["--grade"] not in GRADES:
+            raise UsageError("--grade must be one of green, amber, red")
+        if not _ID_RE.match(f["--plugin"]) or not f["--plugin"].strip():
+            raise UsageError("--plugin must be 1-200 printable characters")
+        if not _RUNTIME_RE.match(f["--runtime"]):
+            raise UsageError("--runtime must be 1-64 chars of letters, digits and . _ + : ~ -")
+        if "--license" in f and not _LICENSE_RE.match(f["--license"]):
+            raise UsageError("--license must be 1-32 chars of letters, digits and . _ -")
+        if "--note" in f and (len(f["--note"]) > _NOTE_MAX or "\x00" in f["--note"]):
+            raise UsageError(f"--note must be at most {_NOTE_MAX} characters")
+    if cmd == "grade" and "--runtime" in f and not _RUNTIME_RE.match(f["--runtime"]):
+        raise UsageError("--runtime must be 1-64 chars of letters, digits and . _ + : ~ -")
+    if cmd == "export-html" and "--out" not in f:
+        raise UsageError("export-html requires --out PATH")
+    return "ok", opts
+
+
+# ---------------------------------------------------------------- commands
+
+
+def run(opts):
+    cmd, f = opts["cmd"], opts["flags"]
+    db = opts["db"] or default_db_path()
+
+    if cmd == "init":
+        con, created = open_rw(db)
+        con.close()
+        return {"schema": SCHEMA, "command": "init", "created": created, "db_version": DB_VERSION}, \
+            f"plugin-compat-db: database {'created' if created else 'already present'}\n"
+
+    if cmd == "import-inventory":
+        rep, n, b, a = parse_inventory(read_inventory_source(f.get("--file")))
+        con, _ = open_rw(db)
+        try:
+            with con:
+                cur = con.execute(
+                    "INSERT INTO inventory_snapshots (imported_at, total_native, total_bridged, total_all, report_json) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (_now(), n, b, a, json.dumps(rep, sort_keys=True, allow_nan=False)),
+                )
+                sid = cur.lastrowid
+        except sqlite3.Error as exc:
+            raise RunError(f"cannot write database: {exc}") from None
+        finally:
+            con.close()
+        return {"schema": SCHEMA, "command": "import-inventory", "snapshot_id": sid,
+                "totals": {"native": n, "bridged": b, "all": a},
+                "warnings": [w for w in rep.get("warnings", []) if isinstance(w, str)]}, \
+            f"plugin-compat-db: imported inventory snapshot {sid}: {a} plugins (native {n}, bridged {b})\n"
+
+    if cmd == "record":
+        con, _ = open_rw(db)
+        checks = {c: bool(f.get(f"--{c}")) for c in CHECKS}
+        try:
+            with con:
+                cur = con.execute(
+                    "INSERT INTO results (plugin, runtime, grade, loads, draws, clicks, keys, audio, license, note, recorded_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (f["--plugin"], f["--runtime"], f["--grade"], *(int(checks[c]) for c in CHECKS),
+                     f.get("--license"), f.get("--note"), _now()),
+                )
+                rid = cur.lastrowid
+        except sqlite3.Error as exc:
+            raise RunError(f"cannot write database: {exc}") from None
+        finally:
+            con.close()
+        return {"schema": SCHEMA, "command": "record", "result_id": rid, "plugin": f["--plugin"],
+                "runtime": f["--runtime"], "grade": f["--grade"], "checks": checks,
+                "license": f.get("--license"), "note": f.get("--note")}, \
+            f"plugin-compat-db: recorded {f['--grade']} for {f['--plugin']} on {f['--runtime']}\n"
+
+    con = open_ro(db)
+    try:
+        if cmd == "grade":
+            g = build_grade(con, f.get("--runtime"))
+            return g, text_grade(g)
+        if cmd == "diff":
+            d = build_diff(con, opts["pos"][0], opts["pos"][1])
+            return d, text_diff(d)
+        if cmd == "export-html":
+            if con is None:
+                raise RunError("export-html: database not initialized (run `plugin-compat-db init`)")
+            g = build_grade(con)
+            rts = g["known_runtimes"]
+            diffs = [build_diff(con, rts[i], rts[i + 1]) for i in range(len(rts) - 1)]
+            out = f["--out"]
+            write_atomic(out, build_html(g, diffs))
+            return {"schema": SCHEMA, "command": "export-html", "written": True,
+                    "bytes": os.path.getsize(out), "runtimes": rts}, \
+                "plugin-compat-db: wrote HTML status page\n"
+    finally:
+        if con is not None:
+            con.close()
+    raise UsageError(f"unknown command: {cmd}")  # unreachable
+
+
+def _scrub_home(text):
+    """Replace the home directory with '~' so error messages never leak private paths."""
+    h = os.environ.get("HOME") or os.path.expanduser("~")
+    return text.replace(h, "~") if h and h != "/" else text
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    try:
+        kind, opts = parse_args(argv)
+    except UsageError as exc:
+        print(f"plugin-compat-db: {exc}", file=sys.stderr)
+        print(USAGE, end="", file=sys.stderr)
+        return 2
+    if kind == "help":
+        print(USAGE, end="")
+        return 0
+    try:
+        data, text = run(opts)
+    except UsageError as exc:
+        print(f"plugin-compat-db: {exc}", file=sys.stderr)
+        return 2
+    except RunError as exc:
+        msg = _scrub_home(str(exc))
+        if opts["json"]:
+            print(json.dumps({"schema": SCHEMA, "command": opts["cmd"], "error": msg},
+                             indent=2, allow_nan=False))
+        print(f"plugin-compat-db: {msg}", file=sys.stderr)
+        return 1
+    if opts["json"]:
+        print(json.dumps(data, indent=2, allow_nan=False))
+    else:
+        print(text, end="")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
