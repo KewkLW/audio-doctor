@@ -20,7 +20,7 @@ audio-doctor -h | --help     # usage without running a check
 
 ## omarchy-studio: single front end
 
-`omarchy-studio` (symlinked into `~/.local/bin/omarchy-studio` by `install.sh`) wraps install, undo, status, hardware detection, first-run baseline, doctor, and update. Pass `--json` in any position for JSON on stdout.
+`omarchy-studio` (symlinked into `~/.local/bin/omarchy-studio` by `install.sh`) wraps install, undo, status, hardware detection, first-run baseline, doctor, and update, and delegates `session`, `rates`, `freeze`, and `plugins` to the kit tools. Pass `--json` in any position for JSON on stdout.
 
 ```
 omarchy-studio install [--start|--no-start] [--force] [--link] [--first-run [--no-audio]] [--install-deps [--dry-run]]
@@ -33,8 +33,15 @@ omarchy-studio detect [--json]                                   # read-only har
 omarchy-studio first-run [--no-audio] [--json]                   # hardware + read-only baseline recs (plays nothing; names audit)
 omarchy-studio doctor [--audit] [--json]                         # passive audio-doctor then config-audit (--audit: config only)
 omarchy-studio update [--apply] [--json]                         # version, local git state (no fetch/pull), migrations
+omarchy-studio session ...                                       # = audit/omarchy-studio-session ... (status, on, off, unpause ID, whitelist list|add|remove)
+omarchy-studio rates ...                                         # = audit/omarchy-studio-rates ... (status, render, apply, undo)
+omarchy-studio freeze ...                                        # = audit/omarchy-studio-freeze ... (status, freeze, unfreeze, snapshot-versions, bundle-diff)
+omarchy-studio plugins [inventory|compat] ...                    # inventory (default) = audit/plugin-inventory; compat = audit/plugin-compat-db
 omarchy-studio help | -h | --help                                # usage without running
 ```
+
+- `session`, `rates`, `freeze`, and `plugins` pass every word after the subcommand to the tool unchanged (a `--json` or `-h` / `--help` before the subcommand is passed on too) and return the tool's exit code. They use the tool in the checkout's `audit/`, else the installed command of the same name on `PATH`. `omarchy-studio session --help`, `rates --help`, `freeze --help`, `plugins inventory --help`, and `plugins compat --help` print the tool's own usage.
+- There is no `omarchy-studio runtime` or `omarchy-studio stems` (exit 2, unknown command). Run `audit/omarchy-studio-runtime` and `audit/omarchy-studio-stems` from the checkout; `install.sh` does not install them.
 
 - `status` always includes the `graph` object (`quantum`, `rate`, `force_quantum`, `force_rate`, `allowed_rates`, `latency_ms`, `dsp_load`). Plain `status` runs no PipeWire tool and sets every `graph` value to `null`. `status --graph` reads it live with one passive `pw-metadata -n settings 0` and one `pw-top -b -n 2` (read-only, plays nothing, ~1 s; missing values stay `null`). `--no-audio` skips PipeWire tools and forces all `graph` values to `null` (wins over `--graph`).
 - `first-run` is read-only and plays nothing: by default it adds one passive `pw-metadata -n settings 0` read for the live graph clock; `--no-audio` reads `/proc`, `/sys`, and config files only (no PipeWire tool, safe under an audio hold). It names `omarchy-audio-audit --first-run` as the next step and never starts it.
@@ -156,6 +163,58 @@ audit/plugin-compat-db -h | --help                                              
 
 - Default DB: `$XDG_DATA_HOME/omarchy-studio/plugin-compat.db` (`XDG_DATA_HOME` defaults to `~/.local/share`). Schema: `omarchy-studio.plugin-compat-db.v1`.
 - Plugin IDs are opaque user-chosen labels (`plugin-inventory` never emits plugin names). `untested` equals `totals.all` (native + bridged) in the newest inventory snapshot minus distinct graded plugin IDs (floor 0). `grade`, `diff`, and `export-html` open the DB read-only. Exit codes: `0` ok, `1` runtime error, `2` usage error.
+
+## omarchy-studio-freeze: studio-safe update freeze and version-bundle audit
+
+`audit/omarchy-studio-freeze` (installed as `omarchy-studio-freeze`; also `omarchy-studio freeze ...`) records an advisory timed update freeze and audits audio-stack version drift. It never edits `/etc/pacman.conf`, never runs sudo, snapper, or a pacman transaction; the only commands it runs are the read-only `pacman -Q` and `uname -r`. Plays no audio.
+
+```
+audit/omarchy-studio-freeze [--json] status                     # freeze, expiry, held packages, drift, audio-stack versions
+audit/omarchy-studio-freeze [--json] freeze [--days N] [--dry-run]   # record a timed freeze (default 7 days, 1 to 365) + print commands
+audit/omarchy-studio-freeze [--json] unfreeze [--dry-run]       # remove the freeze state and print the undo commands
+audit/omarchy-studio-freeze [--json] snapshot-versions          # record all installed package versions
+audit/omarchy-studio-freeze [--json] bundle-diff [--previous]   # newest snapshot vs installed (or vs the snapshot before it)
+audit/omarchy-studio-freeze -h | --help                         # usage without running anything
+```
+
+- Audio stack tracked: kernel, pipewire, wireplumber, wine, yabridge, nvidia. State: `$XDG_STATE_HOME/omarchy-studio/freeze.state.json`; snapshots: `$XDG_STATE_HOME/omarchy-studio/version-snapshots/`. `--dry-run` writes nothing.
+- `freeze` prints the pacman `IgnorePkg` / `--ignore` and snapper pre/post commands for the user to run; nothing is held until they do. Freezing again while frozen keeps the baseline and the later expiry (it never shortens; `unfreeze` first to shorten).
+- `--json` and `-h` / `--help` are accepted in any position; `--dry-run` goes after `freeze` or `unfreeze`. Schema: `omarchy-studio.freeze.v1`. Exit codes: `0` ok (drift is reported, not an error), `1` error (pacman unreadable, corrupt state, no snapshot to compare), `2` bad usage.
+
+## omarchy-studio-runtime: Wine and yabridge runtime health
+
+`audit/omarchy-studio-runtime` (checkout only) is a read-only audit of the Wine and yabridge runtime: versions (and the known broken yabridge <= 5.1.1 with Wine >= 9.22 click offset pair), yabridge config, Wine prefix layout and health, and stuck or orphaned `wineserver` processes. It never launches Wine (only `wine --version` and `yabridgectl --version`), never changes a prefix, package, or file, and plays no audio.
+
+```
+audit/omarchy-studio-runtime                         # text report; exit 1 on a BREAK finding
+audit/omarchy-studio-runtime --json                  # strict JSON (schema omarchy-studio.runtime.v1), exit 0, verdict inside
+audit/omarchy-studio-runtime --wine PATH             # wine binary to ask for --version ('none' = absent)
+audit/omarchy-studio-runtime --yabridgectl PATH      # yabridgectl binary to ask for --version ('none' = absent)
+audit/omarchy-studio-runtime --prefix-dir DIR        # extra Wine prefix candidate (repeatable; WINEPREFIX is audited when set)
+audit/omarchy-studio-runtime --show-paths            # list prefix paths (with ~); off by default, prefix names often name vendors
+audit/omarchy-studio-runtime --orphan-age SECONDS    # wineserver with no Wine program left is orphaned after this age (default 120)
+audit/omarchy-studio-runtime -h | --help             # usage without auditing
+```
+
+- Test and stub environment: `OMARCHY_STUDIO_RUNTIME_WINE_VERSION`, `OMARCHY_STUDIO_RUNTIME_YABRIDGE_VERSION` (use as version output, run nothing), `OMARCHY_STUDIO_RUNTIME_WINE`, `OMARCHY_STUDIO_RUNTIME_YABRIDGECTL` (binary overrides, `none` = absent), `OMARCHY_STUDIO_RUNTIME_PROC` (`/proc` root), `OMARCHY_STUDIO_RUNTIME_PREFIX_DIRS` (colon separated).
+- Exit codes: `0` audit done with no `BREAK` (always with `--json`), `1` a `BREAK` finding in text mode, `2` usage error.
+
+## omarchy-studio-stems: stem delivery validator and manifest
+
+`audit/omarchy-studio-stems` (checkout only) validates a stem delivery and prints a manifest (`--json` on stdout). PATH is a directory (every `*.wav` / `*.wave` in it, not recursive) or a WAV file. It never plays audio and never modifies a file.
+
+```
+audit/omarchy-studio-stems PATH [PATH ...]           # text report
+audit/omarchy-studio-stems --json PATH ...           # strict JSON delivery manifest (schema omarchy-studio.stems.v1)
+audit/omarchy-studio-stems --rate HZ PATH ...        # required sample rate (deviation is an error)
+audit/omarchy-studio-stems --bits N PATH ...         # required bit depth: 8, 16, 24 or 32 (deviation is an error)
+audit/omarchy-studio-stems --channels N PATH ...     # required channel count (deviation is an error)
+audit/omarchy-studio-stems --tolerance-ms MS PATH ...   # allowed stem length difference (default 0: match to the sample)
+audit/omarchy-studio-stems -h | --help               # usage without reading anything
+```
+
+- Checks: sample rate consistency, bit depth, channel count, length alignment, peak and RMS dBFS per stem, clipping (peak >= -0.1 dBFS), silent stems and silent channels, empty, truncated, corrupt, or non-PCM files.
+- Exit codes: `0` delivery clean (warnings allowed), `1` errors found or nothing readable, `2` bad usage (nothing read).
 
 ## omarchy-audio-audit: baseline, first install, power checks
 
