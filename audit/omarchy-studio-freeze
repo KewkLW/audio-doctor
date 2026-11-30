@@ -79,7 +79,8 @@ Commands:
                                in $XDG_STATE_HOME/omarchy-studio/{STATE_NAME} and
                                print the pacman IgnorePkg / --ignore and snapper
                                pre/post commands for you to run; freezing again while
-                               frozen extends the expiry and keeps the baseline
+                               frozen keeps the baseline and the later expiry (it
+                               never shortens; unfreeze first to shorten)
   unfreeze [--dry-run]         remove the freeze state and print the undo commands
   snapshot-versions            record all installed package versions
   bundle-diff [--previous]     compare the newest snapshot with the installed versions
@@ -113,6 +114,21 @@ class UsageError(Exception):
 
 class StateError(Exception):
     pass
+
+
+# pacman package names: lowercase alnum and @._+- , never starting with '-' or '.'.
+# Held names are pasted into a printed sudo line, so anything else is refused on load.
+PKG_NAME_RE = re.compile(r"^[a-z0-9@_+][a-z0-9@._+-]*$")
+PKG_VER_RE = re.compile(r"^[A-Za-z0-9._+:~-]+$")
+
+
+def _strict_json(raw, what):
+    def _reject(val):
+        raise ValueError(f"non-RFC-8259 constant {val}")
+    try:
+        return json.loads(raw.decode("utf-8"), parse_constant=_reject)
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise StateError(f"{what} is not valid JSON ({exc})")
 
 
 def _parse_days(raw):
@@ -294,10 +310,7 @@ def load_state(path):
         return None
     except OSError as exc:
         raise StateError(f"cannot read {path}: {exc}")
-    try:
-        st = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError) as exc:
-        raise StateError(f"{path} is not valid JSON ({exc})")
+    st = _strict_json(raw, path)
     if not isinstance(st, dict) or st.get("schema") != STATE_SCHEMA:
         raise StateError(f"{path} is not an {PROG} state file (schema {STATE_SCHEMA} expected)")
     try:
@@ -307,12 +320,21 @@ def load_state(path):
         raise StateError(f"{path} has a bad timestamp ({exc})")
     held = st.get("held")
     base = st.get("baseline")
-    if not isinstance(held, list) or not all(isinstance(x, str) for x in held):
+    if not isinstance(held, list) or not all(
+        isinstance(x, str) and PKG_NAME_RE.match(x) for x in held
+    ):
         raise StateError(f"{path} has a bad held list")
     if not isinstance(base, dict) or not all(
-        isinstance(k, str) and (v is None or isinstance(v, str)) for k, v in base.items()
+        isinstance(k, str) and PKG_NAME_RE.match(k)
+        and (v is None or (isinstance(v, str) and PKG_VER_RE.match(v)))
+        for k, v in base.items()
     ):
         raise StateError(f"{path} has a bad baseline")
+    days = st.get("days")
+    if days is not None and (
+        type(days) is not int or not MIN_DAYS <= days <= MAX_DAYS
+    ):
+        raise StateError(f"{path} has a bad days value")
     return st
 
 
@@ -509,7 +531,17 @@ def cmd_freeze(days, dry_run, js, env=None, now=None):
     else:
         baseline = {n: pkgs.get(n) for n in held}
         created = _iso(now)
-    expires = _iso(now + datetime.timedelta(days=days))
+    days_req = days
+    new_exp = now + datetime.timedelta(days=days)
+    # Freezing again never shortens an active freeze: the later expiry wins. To shorten
+    # it, unfreeze first.
+    if extended and _parse_iso(old["expires_at"]) >= new_exp:
+        expires = old["expires_at"]
+        days = old.get("days") or days
+        kept = True
+    else:
+        expires = _iso(new_exp)
+        kept = False
     state = {
         "schema": STATE_SCHEMA,
         "created_at": created,
@@ -531,7 +563,9 @@ def cmd_freeze(days, dry_run, js, env=None, now=None):
         "command": "freeze",
         "dry_run": dry_run,
         "written": not dry_run,
-        "extended": extended,
+        "extended": extended and not kept,
+        "kept_longer_expiry": kept,
+        "previous_expires_at": old["expires_at"] if old else None,
         "replaced_expired": bool(old_view["expired"]),
         "state_file": tilde(paths["state"], home),
         "state": state,
@@ -542,8 +576,16 @@ def cmd_freeze(days, dry_run, js, env=None, now=None):
     if js:
         emit_json(payload)
         return 0
-    verb = "would freeze" if dry_run else ("extended freeze" if extended else "froze")
-    print(f"{verb}: {len(held)} audio-stack packages until {expires} ({days} days)")
+    if kept:
+        verb = "would keep freeze" if dry_run else "kept freeze"
+        print(f"{verb}: already runs until {expires}, later than the requested {days_req} days "
+              f"(unfreeze first to shorten it); {len(held)} audio-stack packages")
+    else:
+        if dry_run:
+            verb = "would extend freeze" if extended else "would freeze"
+        else:
+            verb = "extended freeze" if extended else "froze"
+        print(f"{verb}: {len(held)} audio-stack packages until {expires} ({days} days)")
     print(f"  held: {' '.join(held)}")
     print(f"  state: {tilde(paths['state'], home)}" + (" (not written: --dry-run)" if dry_run else ""))
     _print_commands(cmds, "run these yourself for the next update (this tool runs none of them):")
@@ -568,11 +610,6 @@ def cmd_unfreeze(dry_run, js, env=None, now=None):
         else:
             print("no freeze recorded; nothing to undo")
         return 0
-    if not dry_run:
-        try:
-            os.unlink(paths["state"])
-        except OSError as exc:
-            return _err(js, tilde(f"cannot remove {paths['state']}: {exc}", home))
     cmds = render_unfreeze_commands(st["held"])
     payload = {
         "schema": SCHEMA,
@@ -586,8 +623,14 @@ def cmd_unfreeze(dry_run, js, env=None, now=None):
         "commands": cmds,
         "advisory_note": ADVISORY_NOTE,
     }
+    text = json.dumps(payload, indent=2, allow_nan=False)  # fail before deleting anything
+    if not dry_run:
+        try:
+            os.unlink(paths["state"])
+        except OSError as exc:
+            return _err(js, tilde(f"cannot remove {paths['state']}: {exc}", home))
     if js:
-        emit_json(payload)
+        print(text)
         return 0
     print(("would remove" if dry_run else "removed") + f" freeze (was until {st['expires_at']})")
     _print_commands(cmds, "to update normally again (run these yourself):")
@@ -610,11 +653,22 @@ def _snapshot_sort_key(name):
 def load_snapshot(path):
     try:
         with open(path, "rb") as fh:
-            snap = json.loads(fh.read().decode("utf-8"))
-    except (OSError, UnicodeDecodeError, ValueError) as exc:
+            raw = fh.read()
+    except OSError as exc:
         raise StateError(f"cannot read snapshot {path} ({exc})")
+    try:
+        snap = _strict_json(raw, path)
+    except StateError as exc:
+        raise StateError(f"cannot read snapshot {exc}")
     if not isinstance(snap, dict) or snap.get("schema") != SNAPSHOT_SCHEMA:
         raise StateError(f"{path} is not an {PROG} snapshot")
+    try:
+        _parse_iso(snap.get("taken_at"))
+    except ValueError as exc:
+        raise StateError(f"{path} has a bad taken_at ({exc})")
+    kr = snap.get("kernel_running")
+    if kr is not None and not isinstance(kr, str):
+        raise StateError(f"{path} has a bad kernel_running")
     pk = snap.get("packages")
     if not isinstance(pk, dict) or not all(
         isinstance(k, str) and isinstance(v, str) for k, v in pk.items()

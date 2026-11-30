@@ -381,6 +381,52 @@ class StudioFreezeTests(unittest.TestCase):
         self.assertEqual([x["name"] for x in drift], ["pipewire"])
         self.assert_safe()
 
+    def test_refreeze_never_shortens(self):
+        self.run_json("freeze", "--days", "30")
+        with open(self.state_path, encoding="utf-8") as fh:
+            first = json.load(fh)
+        d = self.run_json("freeze", "--days", "2")
+        self.assertFalse(d["extended"])
+        self.assertTrue(d["kept_longer_expiry"])
+        self.assertEqual(d["previous_expires_at"], first["expires_at"])
+        self.assertEqual(d["state"]["expires_at"], first["expires_at"])
+        self.assertEqual(d["state"]["days"], 30)
+        with open(self.state_path, encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh)["expires_at"], first["expires_at"])
+        r = self.run_cli("freeze", "--days", "2")
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("kept freeze: already runs until " + first["expires_at"], r.stdout)
+        self.assert_safe()
+
+    def test_malformed_but_schema_valid_state_exits_one_and_is_kept(self):
+        future = (datetime.datetime.now(datetime.timezone.utc)
+                  + datetime.timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        os.makedirs(os.path.dirname(self.state_path))
+        good = {"schema": "omarchy-studio.freeze-state.v1", "created_at": "2026-11-01T00:00:00Z",
+                "expires_at": future, "days": 7, "held": ["pipewire"],
+                "baseline": {"pipewire": "1:1.6.11-2"}, "advisory": True}
+        bad_variants = [
+            json.dumps(good).replace('"days": 7', '"days": NaN'),
+            json.dumps(good).replace('"days": 7', '"days": Infinity'),
+            json.dumps(dict(good, days=0)),
+            json.dumps(dict(good, days=True)),
+            json.dumps(dict(good, held=["pipewire; rm -rf ~"])),
+            json.dumps(dict(good, held=["-Syu"])),
+            json.dumps(dict(good, baseline={"pipewire": "1.0 && true"})),
+        ]
+        for content in bad_variants:
+            with open(self.state_path, "w", encoding="utf-8") as fh:
+                fh.write(content)
+            before = sha256_file(self.state_path)
+            for args in (("status",), ("freeze",), ("unfreeze",)):
+                d = self.run_json(*args, rc=1)
+                self.assertFalse(d["ok"], content)
+                r = self.run_cli(*args)
+                self.assertEqual(r.returncode, 1, content)
+                self.assertNotIn("Traceback", r.stderr + r.stdout)
+            self.assertEqual(sha256_file(self.state_path), before, content)
+        self.assert_safe()
+
     def test_freeze_replaces_expired(self):
         self.write_state()
         d = self.run_json("freeze", "--days", "1")
@@ -512,6 +558,22 @@ class StudioFreezeTests(unittest.TestCase):
         d = self.run_json("bundle-diff", rc=1)
         self.assertIn("cannot read snapshot", d["error"])
         self.assertNotIn(self.home, d["error"])
+        good = {"schema": "omarchy-studio.version-snapshot.v1", "taken_at": "2026-11-30T12:00:00Z",
+                "kernel_running": "7.3.6-1-omarchy", "packages": {"pipewire": "1:1.6.11-2"}}
+        for snap in ({k: v for k, v in good.items() if k != "taken_at"},
+                     dict(good, kernel_running=5), dict(good, packages=["pipewire"]),
+                     dict(good, schema="other")):
+            with open(os.path.join(self.snap_dir, "20261130T120000Z.json"), "w") as fh:
+                json.dump(snap, fh)
+            for args in (("bundle-diff",),):
+                d = self.run_json(*args, rc=1)
+                self.assertFalse(d["ok"])
+                r = self.run_cli(*args)
+                self.assertEqual(r.returncode, 1)
+                self.assertNotIn("Traceback", r.stderr + r.stdout)
+        with open(os.path.join(self.snap_dir, "20261130T120000Z.json"), "w") as fh:
+            fh.write(json.dumps(good).replace('"7.3.6-1-omarchy"', "NaN"))
+        self.assertIn("non-RFC-8259", self.run_json("bundle-diff", rc=1)["error"])
         self.assert_safe()
 
     # ------------------------------------------------------------ family matching
