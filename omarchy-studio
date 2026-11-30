@@ -8,10 +8,10 @@ kit's data directory, which uninstall.sh never removes). A fresh install records
 there as applied, without running them. The only sudo is install --install-deps without --dry-run: one
 'sudo pacman -S --needed' for the missing required packages.
 
-session, rates, freeze and plugins hand the rest of the line to the kit tool of that name
+session, rates, freeze, runtime, stems and plugins hand the rest of the line to the kit tool of that name
 (audit/omarchy-studio-session, audit/omarchy-studio-rates, audit/omarchy-studio-freeze,
-audit/plugin-inventory, audit/plugin-compat-db) and change only what that tool changes;
-omarchy-studio itself adds nothing to what they do.
+audit/omarchy-studio-runtime, audit/omarchy-studio-stems, audit/plugin-inventory, audit/plugin-compat-db)
+and change only what that tool changes; omarchy-studio itself adds nothing to what they do.
 
 Hardware detection reads /proc and /sys (plus lspci for GPU names when installed). It never plays audio,
 opens a stream, or talks to a device: no pw-*, pactl, adi2 or module status calls.
@@ -68,23 +68,28 @@ Commands:
   freeze ...     studio-safe update freeze and version-bundle audit: runs audit/omarchy-studio-freeze
                  with the rest of the line (status, freeze, unfreeze, snapshot-versions, bundle-diff;
                  'freeze --help' for its usage)
+  runtime ...    Wine and yabridge runtime and prefix health audit: runs audit/omarchy-studio-runtime
+                 with the rest of the line (read only; 'runtime --help' for its options)
+  stems ...      stem delivery validator and manifest generator: runs audit/omarchy-studio-stems
+                 with the rest of the line (read only; 'stems --help' for its options)
   plugins [inventory|compat] ...
                  inventory (the default): runs audit/plugin-inventory (read only plugin scan);
                  compat: runs audit/plugin-compat-db (local compatibility database and grader);
                  'plugins inventory --help' / 'plugins compat --help' for their usage
   help           this text
 
-  session, rates, freeze and plugins hand every word after the subcommand to the kit tool unchanged; a --json
-  or -h/--help given before the subcommand is passed on too. The tool's exit code is omarchy-studio's. The
-  tool is the one next to this checkout (audit/), else the installed command of the same name on PATH.
+  session, rates, freeze, runtime, stems and plugins hand every word after the subcommand to the kit tool
+  unchanged; a --json or -h/--help given before the subcommand is passed on too. The tool's exit code is
+  omarchy-studio's. The tool is the one next to this checkout (audit/), else the installed command of the
+  same name on PATH.
 
 Options:
   --json         machine-readable JSON on stdout (any position)
   -h, --help     this text (also after a command)
 
 Exit: 0 ok, 1 a finding or a failed step, 2 bad usage (nothing was run).
-status, detect, first-run, doctor and update never change audio settings; session, rates, freeze and plugins
-do exactly what the delegated tool does (see its --help). undo never uses sudo; install
+status, detect, first-run, doctor and update never change audio settings; session, rates, freeze, runtime,
+stems and plugins do exactly what the delegated tool does (see its --help). undo never uses sudo; install
 uses it only for the one pacman command of --install-deps without --dry-run.
 """
 
@@ -105,6 +110,8 @@ DELEGATES = {
     "session": "omarchy-studio-session",
     "rates": "omarchy-studio-rates",
     "freeze": "omarchy-studio-freeze",
+    "runtime": "omarchy-studio-runtime",
+    "stems": "omarchy-studio-stems",
 }
 PLUGINS = {
     "inventory": "plugin-inventory",
@@ -130,8 +137,8 @@ class Usage(Exception):
 def parse_args(argv):
     """-> (command, options, json flag, help flag). Raises Usage before anything runs.
 
-    For session, rates, freeze and plugins the options are the list of words after the subcommand, untouched (the
-    tool parses them); for every other command a set of the flags given."""
+    For session, rates, freeze, runtime, stems and plugins the options are the list of words after the subcommand,
+    untouched (the tool parses them); for every other command a set of the flags given."""
     js = hp = False
     cmd = None
     opts = set()
