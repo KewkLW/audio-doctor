@@ -361,6 +361,97 @@ class LiveReadOnlyTests(Scratch):
         self.assertEqual(json.loads(r.stdout)["exit"], 1)
         self.assertEqual(self.guard_calls(), [])
 
+    def test_doctor_exits_1_on_audio_doctor_break_in_text_and_json_modes(self):
+        # Standalone audio-doctor exits 0 even on BREAK; omarchy-studio doctor must exit 1 in both text and --json modes.
+        fake = os.path.join(self.tmp, "kit-break")
+        os.makedirs(fake)
+        shutil.copy(CLI, os.path.join(fake, "omarchy-studio"))
+        exe = os.path.join(fake, "omarchy-studio")
+        ad = os.path.join(fake, "audio-doctor")
+        ca = os.path.join(fake, "config-audit")
+        write(ca, '#!/bin/sh\ncase " $* " in *" --json "*) echo \'{"ok": true, "findings": [], "files": []}\' ;; *) echo "config ok" ;; esac\n')
+        os.chmod(ca, 0o755)
+
+        # Case 1: audio-doctor exits 0 with BREAK in both text and JSON output
+        write(ad,
+              '#!/bin/sh\n'
+              'case " $* " in\n'
+              '  *" --json "*) echo \'{"verdict": "BROKEN at sink: sink muted", "ok": false, "findings": [{"severity": "BREAK", "hop": "sink", "message": "sink muted"}]}\' ;;\n'
+              '  *) printf "VERDICT: BROKEN at sink: sink muted\\n  [BREAK] sink     sink muted\\n" ;;\n'
+              'esac\n'
+              'exit 0\n')
+        os.chmod(ad, 0o755)
+
+        r = self.cli("doctor", exe=exe)
+        self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+        self.assertIn("VERDICT: BROKEN at sink: sink muted", r.stdout)
+        self.assertIn("config ok", r.stdout)
+
+        r = self.cli("doctor", "--json", exe=exe)
+        self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+        d = json.loads(r.stdout)
+        self.assertEqual(d["exit"], 1)
+        self.assertEqual(d["audio_doctor"]["exit"], 0)
+        self.assertFalse(d["audio_doctor"]["report"]["ok"])
+
+        # Case 2: JSON ok=false without findings still exits 1
+        write(ad, '#!/bin/sh\necho \'{"verdict": "BROKEN at routing: unlinked", "ok": false, "findings": []}\'\nexit 0\n')
+        r = self.cli("doctor", "--json", exe=exe)
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(json.loads(r.stdout)["exit"], 1)
+
+        # Case 3: JSON BROKEN verdict alone (without ok or findings) still exits 1
+        write(ad, '#!/bin/sh\necho \'{"verdict": "BROKEN at device: fault"}\'\nexit 0\n')
+        r = self.cli("doctor", "--json", exe=exe)
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(json.loads(r.stdout)["exit"], 1)
+
+        # Case 4: audio-doctor exits 0 with no BREAK (WARN only) -> both text and --json exit 0
+        write(ad,
+              '#!/bin/sh\n'
+              'case " $* " in\n'
+              '  *" --json "*) echo \'{"verdict": "no break found in the chain", "ok": true, "findings": [{"severity": "WARN", "hop": "sink", "message": "low headroom"}]}\' ;;\n'
+              '  *) printf "VERDICT: no break found in the chain\\n  [WARN ] sink     low headroom\\n" ;;\n'
+              'esac\n'
+              'exit 0\n')
+        r = self.cli("doctor", exe=exe)
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertIn("VERDICT: no break found in the chain", r.stdout)
+
+        r = self.cli("doctor", "--json", exe=exe)
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertEqual(json.loads(r.stdout)["exit"], 0)
+        self.assertEqual(self.guard_calls(), [])
+
+    def test_emit_enforces_strict_rfc8259_allow_nan_false(self):
+        import contextlib
+        import io
+        m = load_cli()
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            buf = io.StringIO()
+            with self.assertRaises(ValueError), contextlib.redirect_stdout(buf):
+                m.emit(True, {"value": bad})
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            m.emit(True, {"ok": True, "value": 1.5, "empty": None})
+        parsed = json.loads(buf.getvalue(), parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
+        self.assertEqual(parsed, {"ok": True, "value": 1.5, "empty": None})
+
+        # A child tool returning non-RFC-8259 NaN/Infinity JSON is reported as an error cleanly, never a traceback.
+        fake = os.path.join(self.tmp, "kit-nan")
+        os.makedirs(fake)
+        shutil.copy(CLI, os.path.join(fake, "omarchy-studio"))
+        exe = os.path.join(fake, "omarchy-studio")
+        write(os.path.join(fake, "config-audit"), '#!/bin/sh\necho \'{"ok": true, "level": NaN, "findings": []}\'\nexit 0\n')
+        os.chmod(os.path.join(fake, "config-audit"), 0o755)
+        r = self.cli("doctor", "--audit", "--json", exe=exe)
+        self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+        self.assertNotIn("Traceback", r.stderr)
+        d = json.loads(r.stdout, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
+        self.assertEqual(d["exit"], 1)
+        self.assertIn("error", d["config_audit"])
+        self.assertEqual(self.guard_calls(), [])
+
 
 class InstallUndoTests(Scratch):
     """install / undo through omarchy-studio in a scratch HOME: the link goes in and comes out again."""

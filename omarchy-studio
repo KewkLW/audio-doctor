@@ -856,7 +856,7 @@ def print_update(rep):
 # ------------------------------------------------------------------ commands
 
 def emit(js, obj):
-    print(json.dumps(obj, indent=1))
+    print(json.dumps(obj, indent=1, allow_nan=False))
 
 
 def run_script(name, args, js):
@@ -965,6 +965,33 @@ def cmd_detect(opts, js):
     return 0
 
 
+def _reject_json_constant(token):
+    raise ValueError(f"non-RFC-8259 JSON constant: {token}")
+
+
+def report_has_break(rep):
+    """True when a doctor tool's JSON report indicates a BREAK (ok=False, BROKEN verdict, or BREAK finding)."""
+    if not isinstance(rep, dict):
+        return False
+    if rep.get("ok") is False:
+        return True
+    verdict = rep.get("verdict")
+    if isinstance(verdict, str) and verdict.startswith("BROKEN"):
+        return True
+    findings = rep.get("findings")
+    if isinstance(findings, list) and any(isinstance(f, dict) and f.get("severity") == "BREAK" for f in findings):
+        return True
+    return False
+
+
+def text_has_break(out):
+    """True when audio-doctor's text output reports a BREAK (standalone audio-doctor exits 0 on BREAK)."""
+    for ln in (out or "").splitlines():
+        if ln.startswith("VERDICT: BROKEN") or re.match(r"^\s*\[BREAK\]", ln):
+            return True
+    return False
+
+
 def tool_json(name, args):
     path = os.path.join(REPO, name)
     try:
@@ -973,7 +1000,7 @@ def tool_json(name, args):
         return {"exit": None, "error": str(e)}
     r = {"exit": p.returncode}
     try:
-        r["report"] = json.loads(p.stdout)
+        r["report"] = json.loads(p.stdout, parse_constant=_reject_json_constant)
     except ValueError:
         r["error"] = (p.stderr or p.stdout).strip()[-2000:] or "no JSON output"
     return r
@@ -989,8 +1016,8 @@ def cmd_doctor(opts, js):
             r = tool_json(name, args + ["--json"])
             rep = r.get("report") or {}
             broken = r["exit"] not in (0, 1) or "error" in r
-            breaks = [f for f in rep.get("findings", []) if f.get("severity") == "BREAK"] if isinstance(rep, dict) else []
-            worst = max(worst, 2 if broken else (1 if breaks or r["exit"] == 1 else 0))
+            has_break = report_has_break(rep)
+            worst = max(worst, 2 if broken else (1 if has_break or r["exit"] == 1 else 0))
             res[name.replace("-", "_")] = r
         res["exit"] = min(worst, 1)
         emit(js, res)
@@ -998,14 +1025,24 @@ def cmd_doctor(opts, js):
     for name, args in steps:
         print(f"== {name}")
         sys.stdout.flush()
+        out = ""
         try:
-            rc = sp.call([os.path.join(REPO, name), *args], stdin=sp.DEVNULL, timeout=120)
+            if name == "audio-doctor":
+                p = sp.run([os.path.join(REPO, name), *args], stdout=sp.PIPE, text=True, stdin=sp.DEVNULL, timeout=120)
+                out = p.stdout or ""
+                if out:
+                    sys.stdout.write(out)
+                    sys.stdout.flush()
+                rc = p.returncode
+            else:
+                rc = sp.call([os.path.join(REPO, name), *args], stdin=sp.DEVNULL, timeout=120)
         except (OSError, sp.TimeoutExpired) as e:
             print(f"{PROG}: {name} could not run: {e}", file=sys.stderr)
             rc = 2
         if rc not in (0, 1):
             print(f"{PROG}: {name} exit {rc}", file=sys.stderr)
-        worst = max(worst, 1 if rc else 0)
+        has_break = name == "audio-doctor" and text_has_break(out)
+        worst = max(worst, 1 if rc or has_break else 0)
         print()
     return worst
 
