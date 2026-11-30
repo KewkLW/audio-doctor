@@ -1,0 +1,697 @@
+#!/usr/bin/env python3
+"""omarchy-studio: one command for the Omarchy Studio kit (Phase 0.5 foundation).
+
+install / undo wrap this checkout's install.sh / uninstall.sh (manifest based, no sudo). status, detect,
+doctor and update only read: they change nothing about audio and write nothing, except update --apply,
+which runs pending migrations and records each in ~/.local/state/omarchy-studio/migrations/ (the kit's
+data directory, which uninstall.sh never removes).
+
+Hardware detection reads /proc and /sys (plus lspci for GPU names when installed). It never plays audio,
+opens a stream, or talks to a device: no pw-*, pactl, adi2 or module status calls.
+"""
+import json
+import os
+import re
+import subprocess as sp
+import sys
+
+VERSION = "0.5.0"
+PROG = "omarchy-studio"
+# The real path, so a link in ~/.local/bin finds the checkout it points into (never PATH: that may be
+# another install of the kit).
+REPO = os.path.dirname(os.path.realpath(__file__))
+
+USAGE = f"""usage: {PROG} [--json] COMMAND [options]
+
+Commands:
+  install [--start|--no-start] [--force] [--link]
+                 run install.sh from this checkout (no sudo), then show the first-run hardware report
+  undo           run uninstall.sh: remove exactly what install.sh placed (your data is kept)
+  status         what is installed (manifest, commands, watch unit, modules) and the hardware
+  detect         first-run hardware report: audio interfaces, CPU P-core / E-core topology, GPU
+  doctor [--audit]
+                 audio-doctor (passive live diagnosis, plays nothing) then config-audit;
+                 --audit: config-audit only (no live graph read)
+  update [--apply]
+                 version, git state against the local upstream ref (no fetch, no pull) and the
+                 migration registry; --apply runs pending migrations
+  help           this text
+
+Options:
+  --json         machine-readable JSON on stdout (any position)
+  -h, --help     this text (also after a command)
+
+Exit: 0 ok, 1 a finding or a failed step, 2 bad usage (nothing was run).
+status, detect, doctor and update never change audio settings. install and undo never use sudo.
+"""
+
+COMMANDS = {
+    "install": {"--start", "--no-start", "--force", "--link"},
+    "undo": set(),
+    "status": set(),
+    "detect": set(),
+    "doctor": {"--audit"},
+    "update": {"--apply"},
+    "help": set(),
+}
+
+
+class Usage(Exception):
+    pass
+
+
+def parse_args(argv):
+    """-> (command, options set, json flag, help flag). Raises Usage before anything runs."""
+    js = hp = False
+    cmd = None
+    opts = set()
+    for a in argv:
+        if a == "--json":
+            js = True
+        elif a in ("-h", "--help"):
+            hp = True
+        elif cmd is None and not a.startswith("-"):
+            if a not in COMMANDS:
+                raise Usage(f"unknown command: {a}")
+            cmd = a
+        elif cmd is not None and a in COMMANDS[cmd]:
+            opts.add(a)
+        elif cmd is None:
+            raise Usage(f"unknown option: {a}")
+        else:
+            raise Usage(f"unknown argument for {cmd}: {a}")
+    if {"--start", "--no-start"} <= opts:
+        raise Usage("install: --start and --no-start exclude each other")
+    return cmd, opts, js, hp
+
+
+# ------------------------------------------------------------------ paths
+
+def env_paths(env=None):
+    env = os.environ if env is None else env
+    home = env.get("HOME") or os.path.expanduser("~")
+    data = env.get("XDG_DATA_HOME") or os.path.join(home, ".local", "share")
+    cfg = env.get("XDG_CONFIG_HOME") or os.path.join(home, ".config")
+    return {
+        "home": home,
+        "manifest": os.path.join(data, "audio-doctor", "install-manifest"),
+        "unit": os.path.join(cfg, "systemd", "user", "omarchy-audio-watch.service"),
+        "data_dir": os.path.join(home, ".local", "state", "omarchy-studio"),
+        "migrations_dir": os.path.join(home, ".local", "state", "omarchy-studio", "migrations"),
+    }
+
+
+def tilde(s, home=None):
+    home = home or os.environ.get("HOME") or ""
+    if not isinstance(s, str) or not home or home == "/":
+        return s
+    return s.replace(home.rstrip("/"), "~")
+
+
+def run(cmd, timeout=10, **kw):
+    """-> (exit code, stdout) or (None, '') when the tool is missing or hangs."""
+    try:
+        p = sp.run(cmd, capture_output=True, text=True, timeout=timeout, **kw)
+        return p.returncode, p.stdout
+    except (OSError, sp.TimeoutExpired):
+        return None, ""
+
+
+def read(path, default=None):
+    try:
+        with open(path, errors="replace") as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+# ------------------------------------------------------------------ hardware (read only)
+
+def parse_cpulist(s):
+    """'0-3,8,10-11' -> [0,1,2,3,8,10,11]; empty or bad input -> []."""
+    out = []
+    for part in (s or "").strip().split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            if "-" in part:
+                a, b = part.split("-", 1)
+                out.extend(range(int(a), int(b) + 1))
+            else:
+                out.append(int(part))
+        except ValueError:
+            return []
+    return out
+
+
+def fmt_cpulist(cpus):
+    cpus = sorted(set(cpus))
+    parts, i = [], 0
+    while i < len(cpus):
+        j = i
+        while j + 1 < len(cpus) and cpus[j + 1] == cpus[j] + 1:
+            j += 1
+        parts.append(str(cpus[i]) if i == j else f"{cpus[i]}-{cpus[j]}")
+        i = j + 1
+    return ",".join(parts)
+
+
+# A device serial is often part of an ALSA card name, e.g. "Some Interface (12345678)". Never reported.
+SERIAL_RE = re.compile(r"\s*\((?=[^)]*\d)[0-9A-Za-z]{6,}\)")
+
+
+def clean_name(s):
+    s = SERIAL_RE.sub("", s or "")
+    s = re.sub(r"\s+at\s+(usb-|0x|pci-)\S*.*$", "", s)
+    return s.strip()
+
+
+GPU_VENDORS = {"0x10de": "NVIDIA", "0x1002": "AMD", "0x8086": "Intel", "0x1af4": "virtio", "0x15ad": "VMware",
+               "0x1234": "QEMU"}
+USB_PRO_VENDORS = {"2a39": "RME", "1235": "Focusrite", "0582": "Roland", "194f": "PreSonus", "2b5a": "Universal Audio",
+                   "0763": "M-Audio", "1397": "Behringer", "08bb": "Texas Instruments (generic USB audio)"}
+
+
+def detect_audio(root="/"):
+    proc = os.path.join(root, "proc", "asound")
+    cards_txt = read(os.path.join(proc, "cards"), "") or ""
+    names = {}
+    lines = cards_txt.splitlines()
+    for i, ln in enumerate(lines):
+        m = re.match(r"\s*(\d+)\s+\[[^\]]*\]:\s*(\S+)\s+-\s+(.*)$", ln)
+        if m:
+            longname = lines[i + 1].strip() if i + 1 < len(lines) else ""
+            names[int(m.group(1))] = (m.group(2), m.group(3).strip(), longname)
+    cards = []
+    try:
+        entries = sorted(os.listdir(proc))
+    except OSError:
+        entries = []
+    idx = sorted(int(e[4:]) for e in entries if re.fullmatch(r"card\d+", e))
+    for n in sorted(set(idx) | set(names)):
+        driver, short, longname = names.get(n, ("?", "", ""))
+        card = {"index": n, "driver": driver, "name": clean_name(longname) or clean_name(short) or f"card {n}"}
+        usbid = read(os.path.join(proc, f"card{n}", "usbid"))
+        if usbid and re.fullmatch(r"[0-9a-fA-F]{4}:[0-9a-fA-F]{4}", usbid):
+            vid = usbid.split(":")[0].lower()
+            card.update(bus="usb", usb_id=usbid.lower(), kind="usb interface",
+                        vendor=USB_PRO_VENDORS.get(vid))
+        else:
+            dev = os.path.realpath(os.path.join(root, "sys", "class", "sound", f"card{n}", "device"))
+            addr = os.path.basename(dev)
+            if re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]", addr):
+                card.update(bus="pci", pci=addr)
+                fn0 = os.path.join(root, "sys", "bus", "pci", "devices", addr[:-1] + "0", "class")
+                cls = read(fn0, "") or ""
+                card["kind"] = "gpu hdmi/dp audio" if cls.startswith("0x03") else "onboard"
+            else:
+                card.update(bus="other", kind="other")
+        card = {k: v for k, v in card.items() if v is not None}
+        cards.append(card)
+    return cards
+
+
+def detect_cpu(root="/"):
+    sysc = os.path.join(root, "sys", "devices", "system", "cpu")
+    online = parse_cpulist(read(os.path.join(sysc, "online"), ""))
+    model = None
+    for ln in (read(os.path.join(root, "proc", "cpuinfo"), "") or "").splitlines():
+        if ln.lower().startswith(("model name", "hardware")) and ":" in ln:
+            model = re.sub(r"\s+", " ", ln.split(":", 1)[1]).strip()
+            break
+
+    def group(label, cpus):
+        cores = {}
+        for c in cpus:
+            sib = read(os.path.join(sysc, f"cpu{c}", "topology", "core_cpus_list")) \
+                or read(os.path.join(sysc, f"cpu{c}", "topology", "thread_siblings_list")) or str(c)
+            cores[sib] = 1
+        freqs = [read(os.path.join(sysc, f"cpu{c}", "cpufreq", "cpuinfo_max_freq")) for c in cpus]
+        freqs = [int(f) for f in freqs if f and f.isdigit()]
+        g = {"type": label, "cpus": fmt_cpulist(cpus), "logical": len(cpus), "physical_cores": len(cores)}
+        if freqs:
+            g["max_mhz"] = max(freqs) // 1000
+        return g
+
+    groups = []
+    hybrid = False
+    pc = parse_cpulist(read(os.path.join(root, "sys", "devices", "cpu_core", "cpus"), ""))
+    ec = parse_cpulist(read(os.path.join(root, "sys", "devices", "cpu_atom", "cpus"), ""))
+    if pc and ec:
+        hybrid = True
+        groups = [group("P-core", pc), group("E-core", ec)]
+    elif online:
+        groups = [group("core", online)]
+    out = {"model": model, "logical_cpus": len(online), "hybrid": hybrid, "groups": groups}
+    iso = read(os.path.join(sysc, "isolated"))
+    if iso:
+        out["isolated"] = iso
+    smt = read(os.path.join(sysc, "smt", "active"))
+    if smt in ("0", "1"):
+        out["smt"] = smt == "1"
+    gov = read(os.path.join(sysc, "cpu0", "cpufreq", "scaling_governor"))
+    if gov:
+        out["governor"] = gov
+    return out
+
+
+def lspci_names(root="/"):
+    if root != "/":
+        return {}
+    rc, out = run(["lspci", "-mm"], timeout=5)
+    names = {}
+    if rc != 0:
+        return names
+    for ln in out.splitlines():
+        m = re.match(r'(\S+)\s+"([^"]*)"\s+"([^"]*)"\s+"([^"]*)"', ln)
+        if m:
+            addr = m.group(1) if m.group(1).count(":") == 2 else "0000:" + m.group(1)
+            names[addr] = f"{m.group(3)} {m.group(4)}".strip()
+    return names
+
+
+def detect_gpu(root="/"):
+    drm = os.path.join(root, "sys", "class", "drm")
+    try:
+        cards = sorted(e for e in os.listdir(drm) if re.fullmatch(r"card\d+", e))
+    except OSError:
+        cards = []
+    names = lspci_names(root) if cards else {}
+    gpus = []
+    for c in cards:
+        d = os.path.join(drm, c, "device")
+        vendor = read(os.path.join(d, "vendor"))
+        g = {"card": c, "vendor": GPU_VENDORS.get(vendor, vendor or "?")}
+        drv = os.path.join(d, "driver")
+        if os.path.exists(drv) or os.path.islink(drv):
+            g["driver"] = os.path.basename(os.path.realpath(drv))
+        addr = os.path.basename(os.path.realpath(d))
+        if re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]", addr):
+            g["pci"] = addr
+            if addr in names:
+                g["name"] = names[addr]
+        if read(os.path.join(d, "boot_vga")) == "1":
+            g["boot_vga"] = True
+        gpus.append(g)
+    return gpus
+
+
+def notes_for(hw):
+    notes = []
+    ifaces = [c for c in hw["audio"] if c.get("bus") == "usb"]
+    if not hw["audio"]:
+        notes.append("No ALSA sound card found. Check that the interface is plugged in and powered.")
+    elif not ifaces:
+        notes.append("No USB audio interface found; only onboard or GPU audio. Studio work wants an interface.")
+    else:
+        notes.append("USB audio interface(s): " + ", ".join(c["name"] for c in ifaces) + ".")
+    cpu = hw["cpu"]
+    if cpu.get("hybrid"):
+        p = cpu["groups"][0]
+        notes.append(f"Hybrid CPU: P-cores are cpus {p['cpus']}. Audio and DAW threads belong there (Phase 1 sets this up).")
+    if cpu.get("governor") and cpu["governor"] not in ("performance",):
+        notes.append(f"CPU governor is '{cpu['governor']}'. A low-latency session usually wants 'performance' (not changed here).")
+    if any(g.get("vendor") == "NVIDIA" and g.get("driver") == "nvidia" for g in hw["gpu"]):
+        notes.append("NVIDIA proprietary driver in use: watch the audit for latency spikes.")
+    return notes
+
+
+def detect_hardware(root="/"):
+    hw = {"audio": detect_audio(root), "cpu": detect_cpu(root), "gpu": detect_gpu(root)}
+    hw["notes"] = notes_for(hw)
+    return hw
+
+
+def print_hardware(hw):
+    print("Audio interfaces:")
+    if not hw["audio"]:
+        print("  none found")
+    for c in hw["audio"]:
+        extra = c.get("usb_id") or c.get("pci") or ""
+        vendor = f", {c['vendor']}" if c.get("vendor") else ""
+        print(f"  card {c['index']}: {c['name']}  [{c.get('kind', '?')}, {c['driver']}{vendor}{', ' + extra if extra else ''}]")
+    cpu = hw["cpu"]
+    print("CPU:")
+    print(f"  {cpu.get('model') or 'unknown model'}: {cpu['logical_cpus']} logical cpus"
+          + (", hybrid" if cpu["hybrid"] else "")
+          + (f", SMT {'on' if cpu['smt'] else 'off'}" if "smt" in cpu else "")
+          + (f", governor {cpu['governor']}" if cpu.get("governor") else ""))
+    for g in cpu["groups"]:
+        mhz = f", up to {g['max_mhz']} MHz" if g.get("max_mhz") else ""
+        print(f"  {g['type']:6}  cpus {g['cpus']}  ({g['physical_cores']} cores, {g['logical']} threads{mhz})")
+    if cpu.get("isolated"):
+        print(f"  isolated cpus: {cpu['isolated']}")
+    print("GPU:")
+    if not hw["gpu"]:
+        print("  none found")
+    for g in hw["gpu"]:
+        bits = [g.get("driver"), g.get("pci"), "boot display" if g.get("boot_vga") else None]
+        print(f"  {g['card']}: {g.get('name') or g['vendor']}  [{', '.join(b for b in bits if b)}]")
+    if hw.get("notes"):
+        print("Notes:")
+        for n in hw["notes"]:
+            print(f"  {n}")
+
+
+# ------------------------------------------------------------------ installed state (read only)
+
+def sha256(path):
+    import hashlib
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as f:
+            for b in iter(lambda: f.read(1 << 16), b""):
+                h.update(b)
+    except OSError:
+        return None
+    return h.hexdigest()
+
+
+def read_manifest(path):
+    rows = []
+    try:
+        with open(path) as f:
+            for ln in f:
+                parts = ln.rstrip("\n").split("\t")
+                if len(parts) >= 2 and parts[1]:
+                    rows.append((parts[0], parts[1], parts[2] if len(parts) > 2 else ""))
+    except OSError:
+        return None
+    return rows
+
+
+def entry_state(t, p, x):
+    if t == "f":
+        if os.path.islink(p) or not os.path.isfile(p):
+            return "missing"
+        return "ok" if sha256(p) == x else "changed"
+    if t == "l":
+        if not os.path.islink(p):
+            return "missing"
+        return "ok" if os.readlink(p) == x else "changed"
+    return "ok" if os.path.isdir(p) else "missing"
+
+
+def installed_state(env=None):
+    paths = env_paths(env)
+    rows = read_manifest(paths["manifest"])
+    st = {"manifest": paths["manifest"], "installed": rows is not None, "source": REPO,
+          "commands": [], "unit": None, "modules": [], "data_dir": paths["data_dir"],
+          "data_dir_exists": os.path.isdir(paths["data_dir"])}
+    if rows is None:
+        return st
+    bindir = next((p for t, p, _ in reversed(rows) if t == "b"), None)
+    st["bindir"] = bindir
+    for t, p, x in rows:
+        if t in ("f", "l") and bindir and os.path.dirname(p) == bindir:
+            st["commands"].append({"name": os.path.basename(p), "kind": "link" if t == "l" else "copy",
+                                   "state": entry_state(t, p, x)})
+        elif t == "f" and p == paths["unit"]:
+            u = {"path": p, "state": entry_state(t, p, x)}
+            # Only ask systemd about the unit when it really loads this very file (a scratch HOME never matches).
+            rc, out = run(["systemctl", "--user", "show", "-p", "FragmentPath,ActiveState,UnitFileState",
+                           "omarchy-audio-watch.service"], timeout=5)
+            props = dict(ln.split("=", 1) for ln in out.splitlines() if "=" in ln) if rc == 0 else {}
+            if props.get("FragmentPath") == p:
+                u["active"] = props.get("ActiveState")
+                u["enabled"] = props.get("UnitFileState")
+            else:
+                u["active"] = None
+            st["unit"] = u
+        elif t == "m":
+            st["modules"].append({"name": x or os.path.basename(p), "present": os.path.isdir(p)})
+    return st
+
+
+def print_state(st):
+    home = env_paths()["home"]
+    print(f"omarchy-studio {VERSION} from {tilde(st['source'], home)}")
+    if not st["installed"]:
+        print(f"Installed: no (no manifest at {tilde(st['manifest'], home)}). Install with: {PROG} install")
+    else:
+        print(f"Installed: yes, manifest {tilde(st['manifest'], home)}, commands in {tilde(st.get('bindir') or '?', home)}")
+        for c in st["commands"]:
+            print(f"  {c['name']:22} {c['kind']:5} {c['state']}")
+        u = st["unit"]
+        if u:
+            act = "not loaded by your systemd" if u["active"] is None else f"{u['active']}, {u.get('enabled')}"
+            print(f"  watch unit             {u['state']} ({act})")
+        for m in st["modules"]:
+            print(f"  module {m['name']:15} {'present' if m['present'] else 'missing'}")
+        bad = [c for c in st["commands"] if c["state"] != "ok"]
+        if bad:
+            print(f"  {len(bad)} command(s) changed or missing: {PROG} install --force puts them back")
+    print(f"Your data: {tilde(st['data_dir'], home)} ({'present' if st['data_dir_exists'] else 'none yet'}; never removed by undo)")
+
+
+# ------------------------------------------------------------------ update and migrations
+
+# The migration registry. Omarchy-style: each entry runs once per user, in id order, and is recorded as an
+# empty marker file named by its id in ~/.local/state/omarchy-studio/migrations/. An id is a sortable
+# timestamp (YYYYMMDDHHMM-short-name). A migration must be safe to run twice and return True on success.
+# Phase 0.5 ships the mechanism with no migrations; each later phase appends its own here.
+MIGRATIONS = []  # [{"id": "202612011200-example", "summary": "...", "run": callable(env) -> bool}]
+
+
+def migration_state(env=None, registry=None):
+    registry = MIGRATIONS if registry is None else registry
+    mdir = env_paths(env)["migrations_dir"]
+    try:
+        done = set(os.listdir(mdir))
+    except OSError:
+        done = set()
+    ms = sorted(registry, key=lambda m: m["id"])
+    return {"dir": mdir, "registered": len(ms), "applied": [m["id"] for m in ms if m["id"] in done],
+            "pending": [{"id": m["id"], "summary": m.get("summary", "")} for m in ms if m["id"] not in done]}
+
+
+def apply_migrations(env=None, registry=None, log=print):
+    """Run each pending migration in id order; stop at the first failure. -> (applied ids, failed id or None)."""
+    registry = MIGRATIONS if registry is None else registry
+    mdir = env_paths(env)["migrations_dir"]
+    pending = {p["id"] for p in migration_state(env, registry)["pending"]}
+    applied = []
+    for m in sorted(registry, key=lambda m: m["id"]):
+        if m["id"] not in pending:
+            continue
+        log(f"  migration {m['id']}: {m.get('summary', '')}")
+        try:
+            ok = bool(m["run"](env))
+        except Exception as e:  # a migration's crash is its failure, reported, never a traceback
+            log(f"    failed: {e}")
+            ok = False
+        if not ok:
+            return applied, m["id"]
+        os.makedirs(mdir, exist_ok=True)
+        with open(os.path.join(mdir, m["id"]), "w"):
+            pass
+        applied.append(m["id"])
+    return applied, None
+
+
+def git_state(repo=REPO):
+    def g(*args):
+        rc, out = run(["git", "-C", repo, *args], timeout=10, env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"})
+        return out.strip() if rc == 0 else None
+
+    if g("rev-parse", "--is-inside-work-tree") != "true":
+        return {"git": False}
+    st = {"git": True, "head": g("rev-parse", "--short", "HEAD"), "branch": g("symbolic-ref", "--short", "-q", "HEAD"),
+          "describe": g("describe", "--always", "--tags", "--dirty")}
+    st["dirty"] = bool(st["describe"] and st["describe"].endswith("-dirty"))
+    up = g("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}") if st["branch"] else None
+    st["upstream"] = up
+    if up:
+        cnt = g("rev-list", "--left-right", "--count", "HEAD...@{u}")
+        if cnt and len(cnt.split()) == 2:
+            st["ahead"], st["behind"] = (int(x) for x in cnt.split())
+    return st
+
+
+def update_report(env=None):
+    return {"version": VERSION, "source": REPO, "git": git_state(), "migrations": migration_state(env)}
+
+
+def print_update(rep):
+    home = env_paths()["home"]
+    g = rep["git"]
+    print(f"omarchy-studio {rep['version']} from {tilde(rep['source'], home)}")
+    if not g["git"]:
+        print("  not a git checkout: update by installing a newer copy")
+    else:
+        print(f"  git {g.get('describe') or g.get('head')} on {g.get('branch') or 'a detached HEAD'}"
+              + (" (uncommitted changes)" if g.get("dirty") else ""))
+        if not g.get("upstream"):
+            print("  no upstream branch set: nothing to compare against")
+        else:
+            print(f"  against {g['upstream']} as last fetched: {g.get('behind', '?')} behind, {g.get('ahead', '?')} ahead"
+                  " (no fetch was done)")
+            if g.get("behind"):
+                print(f"  to update: git -C {tilde(rep['source'], home)} pull --ff-only, then {PROG} update --apply")
+    m = rep["migrations"]
+    print(f"Migrations: {m['registered']} registered, {len(m['applied'])} applied, {len(m['pending'])} pending")
+    for p in m["pending"]:
+        print(f"  pending {p['id']}: {p['summary']}")
+    if m["pending"]:
+        print(f"  run them with: {PROG} update --apply")
+
+
+# ------------------------------------------------------------------ commands
+
+def emit(js, obj):
+    print(json.dumps(obj, indent=1))
+
+
+def run_script(name, args, js):
+    path = os.path.join(REPO, name)
+    if not os.path.isfile(path):
+        msg = f"{name} not found next to {PROG} ({tilde(REPO)}); run {PROG} from a checkout of the kit"
+        return 1, msg
+    if js:
+        try:
+            p = sp.run([path, *args], capture_output=True, text=True, stdin=sp.DEVNULL, timeout=600)
+            return p.returncode, (p.stdout + p.stderr)
+        except (OSError, sp.TimeoutExpired) as e:
+            return 1, str(e)
+    try:
+        return sp.call([path, *args]), None
+    except OSError as e:
+        return 1, str(e)
+
+
+def cmd_install(opts, js):
+    args = [o for o in ("--start", "--no-start", "--force", "--link") if o in opts]
+    if js and "--start" not in args:
+        args.append("--no-start")   # never prompt when the output is for a machine
+    if not js:
+        print(f"== install.sh {' '.join(args)}".rstrip())
+    rc, out = run_script("install.sh", args, js)
+    if out and not js:
+        print(out, file=sys.stderr)
+    hw = detect_hardware()
+    if js:
+        emit(js, {"command": "install", "exit": rc, "output": out, "hardware": hw})
+    else:
+        print("\n== first-run hardware report (read only)")
+        print_hardware(hw)
+    return 1 if rc else 0
+
+
+def cmd_undo(opts, js):
+    if not js:
+        print("== uninstall.sh")
+    rc, out = run_script("uninstall.sh", [], js)
+    if js:
+        emit(js, {"command": "undo", "exit": rc, "output": out})
+    elif out:
+        print(out, file=sys.stderr)
+    return 1 if rc else 0
+
+
+def cmd_status(opts, js):
+    st = installed_state()
+    hw = detect_hardware()
+    if js:
+        emit(js, {"command": "status", "version": VERSION, "install": st, "hardware": hw})
+    else:
+        print_state(st)
+        print()
+        print_hardware(hw)
+    return 0
+
+
+def cmd_detect(opts, js):
+    hw = detect_hardware()
+    if js:
+        emit(js, {"command": "detect", "hardware": hw})
+    else:
+        print_hardware(hw)
+    return 0
+
+
+def tool_json(name, args):
+    path = os.path.join(REPO, name)
+    try:
+        p = sp.run([path, *args], capture_output=True, text=True, stdin=sp.DEVNULL, timeout=120)
+    except (OSError, sp.TimeoutExpired) as e:
+        return {"exit": None, "error": str(e)}
+    r = {"exit": p.returncode}
+    try:
+        r["report"] = json.loads(p.stdout)
+    except ValueError:
+        r["error"] = (p.stderr or p.stdout).strip()[-2000:] or "no JSON output"
+    return r
+
+
+def cmd_doctor(opts, js):
+    # Never --fix or --tone: doctor only reads.
+    steps = [("config-audit", [])] if "--audit" in opts else [("audio-doctor", []), ("config-audit", [])]
+    worst = 0
+    if js:
+        res = {"command": "doctor"}
+        for name, args in steps:
+            r = tool_json(name, args + ["--json"])
+            rep = r.get("report") or {}
+            broken = r["exit"] not in (0, 1) or "error" in r
+            breaks = [f for f in rep.get("findings", []) if f.get("severity") == "BREAK"] if isinstance(rep, dict) else []
+            worst = max(worst, 2 if broken else (1 if breaks or r["exit"] == 1 else 0))
+            res[name.replace("-", "_")] = r
+        res["exit"] = min(worst, 1)
+        emit(js, res)
+        return min(worst, 1)
+    for name, args in steps:
+        print(f"== {name}")
+        sys.stdout.flush()
+        try:
+            rc = sp.call([os.path.join(REPO, name), *args], stdin=sp.DEVNULL, timeout=120)
+        except (OSError, sp.TimeoutExpired) as e:
+            print(f"{PROG}: {name} could not run: {e}", file=sys.stderr)
+            rc = 2
+        if rc not in (0, 1):
+            print(f"{PROG}: {name} exit {rc}", file=sys.stderr)
+        worst = max(worst, 1 if rc else 0)
+        print()
+    return worst
+
+
+def cmd_update(opts, js):
+    rep = update_report()
+    rc = 0
+    if "--apply" in opts:
+        lines = []
+        applied, failed = apply_migrations(log=lines.append if js else print)
+        rep["applied_now"], rep["failed"] = applied, failed
+        rep["migrations"] = migration_state()
+        rc = 1 if failed else 0
+        if not js:
+            print("Applied: " + (", ".join(applied) if applied else "nothing pending") + (f"; FAILED at {failed}" if failed else ""))
+        else:
+            rep["log"] = lines
+    if js:
+        emit(js, {"command": "update", **rep})
+    else:
+        print_update(rep)
+    return rc
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    try:
+        cmd, opts, js, hp = parse_args(argv)
+    except Usage as e:
+        print(f"{PROG}: {e}", file=sys.stderr)
+        print(USAGE, end="", file=sys.stderr)
+        return 2
+    if hp or cmd in (None, "help"):
+        if js:
+            emit(js, {"usage": USAGE, "version": VERSION, "commands": sorted(COMMANDS)})
+        else:
+            print(USAGE, end="")
+        return 0
+    return {"install": cmd_install, "undo": cmd_undo, "status": cmd_status, "detect": cmd_detect,
+            "doctor": cmd_doctor, "update": cmd_update}[cmd](opts, js)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

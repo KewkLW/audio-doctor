@@ -10,6 +10,7 @@ install.sh [options]
 
 Installs into the current user's home (honours HOME, XDG_CONFIG_HOME, XDG_DATA_HOME):
   commands   ~/.local/bin/{audio-doctor,config-audit,whatis,omarchy-audio-audit,omarchy-audio-watch,footprint}
+  front end  ~/.local/bin/omarchy-studio (always a symlink to this checkout: it runs install.sh and uninstall.sh from here)
   unit       $XDG_CONFIG_HOME/systemd/user/omarchy-audio-watch.service (installed, not started)
   skill      ~/.claude/skills/audio-doctor/SKILL.md
   modules    $XDG_DATA_HOME/audio-doctor/modules/ (each module: detect && enable)
@@ -251,6 +252,10 @@ for e in "${KIT[@]}"; do
   if [ $LINK = 1 ]; then put_link "$SRC/$s" "$BIN/$n" && CMD_OK[$n]=1   # linked: Python caches inside the checkout
   else put_file "$SRC/$s" "$BIN/$n" 0755 && CMD_OK[$n]=1 && put_pyc "$BIN/$n"; fi
 done
+# omarchy-studio is linked even without --link: it finds install.sh, uninstall.sh and the kit commands
+# next to its own real path, so a copy in the bin dir would have nothing to run.
+if [ -f "$SRC/omarchy-studio" ]; then put_link "$SRC/omarchy-studio" "$BIN/omarchy-studio" && CMD_OK[omarchy-studio]=1
+else FAILED+=("$BIN/omarchy-studio (source omarchy-studio not found in the checkout)"); fi
 
 # Watch unit: ExecStart points at the bin directory used above.
 UNIT_PLACED=0

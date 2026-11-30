@@ -7,6 +7,7 @@ case ${1:-} in
   -h|--help)
     echo "uninstall.sh: stop and remove the watch unit, run each module's disable, then remove every"
     echo "file install.sh listed in \$XDG_DATA_HOME/audio-doctor/install-manifest. Honours HOME and XDG_*."
+    echo "That includes the omarchy-studio link (omarchy-studio undo runs this script)."
     echo "Your results in ~/.local/state/omarchy-studio are never touched."
     exit 0 ;;
   "") ;;
