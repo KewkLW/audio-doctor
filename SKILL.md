@@ -1,6 +1,6 @@
 ---
 name: audio-doctor
-description: Diagnose "no sound" / audio problems on this machine fast. Run `audio-doctor` FIRST for any "I don't hear X", "no audio", "sound stopped", "YT is silent", headphones/interface silent, wrong output, crackle-free-but-silent, or after touching PipeWire/WirePlumber config. It meters real signal at every hop (app stream -> sink -> loopback -> hardware sink -> optional RME ADI-2 device state) and names the first broken hop in ~3 s.
+description: Diagnose "no sound" / audio problems on this machine fast. Run `audio-doctor` FIRST for any "I don't hear X", "no audio", "sound stopped", "YT is silent", headphones/interface silent, wrong output, crackle-free-but-silent, or after touching PipeWire/WirePlumber config. It meters real signal at every hop (app stream -> sink -> loopback -> hardware sink -> optional RME ADI-2 device state), detects dead/stalled capture streams (G24), and names the first broken hop in ~3 s.
 ---
 
 # audio-doctor
@@ -10,16 +10,40 @@ description: Diagnose "no sound" / audio problems on this machine fast. Run `aud
 ```
 audio-doctor                 # always start here (~3 s, passive, no sound made)
 audio-doctor --app youtube   # one app's streams only (matches app or tab/media name)
+audio-doctor --secs 2.0      # metering window in seconds (default 1.0)
 audio-doctor --tone          # ALSO plays a quiet -30 dBFS 440 Hz tone into the default sink; tell the user first
-audio-doctor --json          # machine-readable JSON
+audio-doctor --json          # machine-readable JSON output
 audio-doctor --fix           # relink streams/loopbacks whose target is back but unlinked, then diagnose
-audio-doctor --audit         # config audit only (= `config-audit`)
-audio-doctor --help          # usage without running a check
+audio-doctor --audit         # config audit only (= `config-audit`; accepts --json)
+audio-doctor -h | --help     # usage without running a check
 ```
+
+## omarchy-studio: single front end
+
+`omarchy-studio` (symlinked into `~/.local/bin/omarchy-studio` by `install.sh`) wraps install, undo, status, hardware detection, doctor, and update. Pass `--json` in any position for JSON on stdout.
+
+```
+omarchy-studio install [--start|--no-start] [--force] [--link]   # run install.sh (no sudo) + first-run hardware report
+omarchy-studio undo                                              # run uninstall.sh (keeps ~/.local/state/omarchy-studio/)
+omarchy-studio status [--json]                                   # installed manifest, commands, watch unit, modules, hardware
+omarchy-studio detect [--json]                                   # read-only hardware report: audio, CPU P/E topology, GPU
+omarchy-studio doctor [--audit] [--json]                         # passive audio-doctor then config-audit (--audit: config only)
+omarchy-studio update [--apply] [--json]                         # version, local git state (no fetch/pull), migrations
+omarchy-studio help | -h | --help                                # usage without running
+```
+
+Exit codes: `0` ok, `1` finding or failed step, `2` bad usage (nothing run). `status`, `detect`, `doctor`, and `update` never change audio settings; `install` and `undo` never use sudo.
 
 ## config-audit: catch config traps before they break audio
 
 `config-audit` (folded into every `audio-doctor` run as hop `config`) reads every PipeWire/WirePlumber drop-in (`/usr/share`, `/etc`, `~/.config`) via `spa-json-dump` and compares it with the running graph. Run it after ANY PipeWire/WirePlumber config change.
+
+```
+config-audit                 # read-only lint of PipeWire/WirePlumber drop-ins
+config-audit --json          # machine-readable JSON output
+config-audit --fix           # relink live streams whose target is present
+config-audit -h | --help     # usage without running a check
+```
 
 | check | flags | why it matters |
 |---|---|---|
@@ -34,17 +58,38 @@ audio-doctor --help          # usage without running a check
 
 Verify a new loopback flag set without restarting PipeWire: `pw-loopback` against a `pactl load-module module-null-sink`, then unload/reload the sink (present -> gone -> back, cold start, capture direction).
 
+## pw-err-watch: watch PipeWire per-node ERR counters
+
+`audit/pw-err-watch` is a read-only PipeWire per-node `ERR` watcher backed by `pw-top -b -n 2`. It skips unmeasured rows (`W/Q` of `???` or `---`) so initial frames never cause fake `ERR=0` resets, re-baselines cleanly when nodes vanish and reappear, and gates RME nodes on `modules/rme-adi2/detect`.
+
+```
+audit/pw-err-watch                     # watch until Ctrl-C (default 2.0 s interval)
+audit/pw-err-watch --once              # poll once and exit (= --count 1)
+audit/pw-err-watch --count 5           # run N polls and exit
+audit/pw-err-watch --interval 1.0      # seconds between polls (default 2.0)
+audit/pw-err-watch --once --json       # single JSON report (omit --once/--count for streaming JSON lines)
+audit/pw-err-watch -h | --help         # usage without running pw-top
+```
+
 ## omarchy-audio-audit: baseline, first install, power checks
 
 `omarchy-audio-audit` measures how fit the machine is for realtime audio. Run it on a first install (`--first-run`), before/after any tuning change, and when troubleshooting crackles or latency.
 
 ```
 omarchy-audio-audit                                  # ~12 min: idle + synthetic stress; ONE sudo prompt for root probes
+omarchy-audio-audit status [--json]                  # read-only status of saved audits and environment (no audio, no sudo)
+omarchy-audio-audit report [ID] [--json]             # read-only summary of latest or named saved audit (no audio, no sudo)
+omarchy-audio-audit --json                           # shorthand for status --json
 omarchy-audio-audit --quick                          # ~4 min smoke test
 omarchy-audio-audit --quick --no-root --loads idle   # ~1.5 min smoke test, no sudo
+omarchy-audio-audit --sizes 1024,256,128,64,32       # buffer sizes for the sweep
 omarchy-audio-audit --daw 60                         # a DAW is connected: xruns at the CURRENT buffer, never changes it
+omarchy-audio-audit --first-run                      # write to the 'first-run' slot once (skips if it exists)
+omarchy-audio-audit --sudo prompt|ntfy|keyring       # sudo auth mode (default: prompt on tty)
+omarchy-audio-audit --label NAME                     # tag the result dir
+omarchy-audio-audit --no-disk                        # skip the NVMe cold-read (disk wake) test
 omarchy-audio-audit --disk-path /path/to/samples     # disk wake test on the sample library's drive
-omarchy-audio-audit --help                           # usage without starting a run
+omarchy-audio-audit -h | --help                      # usage without starting a run
 ```
 
 - Per load: latency probes (P/E split on hybrid CPUs), buffer sweep (interface vs client xruns, valid only if the driver ran at that size), context (temp, throttling, top CPU).
@@ -54,8 +99,17 @@ omarchy-audio-audit --help                           # usage without starting a 
 
 ## omarchy-audio-watch and footprint
 
-- `omarchy-audio-watch`: 30 s background monitor (CPU temp/throttling, NVMe temps, PipeWire hardware/DAW xruns, NVIDIA GPU metrics if present) with `omarchy-audio-watch report OUT.html` and `omarchy-audio-watch event "text"`.
-- `footprint NAME [--secs 30]` / `footprint compare A B`: CPU, memory, threads and PipeWire graph snapshots for before/after comparisons.
+- `omarchy-audio-watch`: 30 s background monitor (CPU temp/throttling, NVMe temps, PipeWire hardware/DAW xruns, NVIDIA GPU metrics if present).
+  - `omarchy-audio-watch run [--interval 30]` (user service: `omarchy-audio-watch.service`)
+  - `omarchy-audio-watch status [--json]` (bare `--json` runs `status --json`)
+  - `omarchy-audio-watch event "text" [--json]`
+  - `omarchy-audio-watch report [OUT.html] [--since 'YYYY-MM-DD HH:MM'] [--json]`
+  - `omarchy-audio-watch -h | --help`
+- `footprint` (`audit/footprint`): CPU, memory, threads, and PipeWire graph snapshots for before/after comparisons.
+  - `footprint NAME [--secs 30] [--json]`
+  - `footprint compare A B [--json]`
+  - `footprint list [--json]` (alias `status`; bare `--json` runs `list --json`)
+  - `footprint -h | --help`
 
 ## Optional RME ADI-2 Pro module: studio-keepalive
 
@@ -75,11 +129,11 @@ studio-keepalive status
 `whatis` names the real app behind generic process names. `audio-doctor` imports it to label every stream owner and app.
 
 ```
-whatis PID            # one pid -> real app, runtime, Wine/Proton prefix, SteamAppId
-whatis discord        # by comm / real name / window class or title
+whatis PID|NAME       # one pid, or every app matching NAME (comm / real name / window class or title)
 whatis --gui          # every window
 whatis --audio        # every window app + every PipeWire client
-whatis --json ...     # machine-readable JSON
+whatis --json ...     # machine-readable JSON (defaults to --audio if no target is given)
+whatis -h | --help    # usage without running
 ```
 
 Runtimes: native, chromium-webapp (`--app=` URL), electron (`app.asar`), wine-proton (`WINEPREFIX` / `STEAM_COMPAT_DATA_PATH` / default `~/.wine`, `PROTONPATH`, `SteamAppId`), appimage, flatpak, interpreter-script.
@@ -90,11 +144,13 @@ Runtimes: native, chromium-webapp (`--app=` URL), electron (`app.asar`), wine-pr
 
 - Severity: `BREAK` (audio stops here) > `WARN` > `INFO`. The first `BREAK` is the answer.
 - `level` is MEASURED peak, not a setting. `SILENT` = below -90 dBFS.
+- `DEAD (capture stalled)` / `[BREAK] capture` (G24): the capture stream did not deliver advancing PCM (exited early, capture error, 0 bytes, stalled midway, or too few frames) or a PipeWire node is in `ERROR` state. In `--json`, look for `capture_status: "dead_capture"`, `capture_frames`, and `capture_reason`.
 
 ## Known failure -> fix
 
 | Symptom in report | Cause | Fix |
 |---|---|---|
+| `[BREAK] capture` / `DEAD (capture stalled)` / PipeWire node in `ERROR` state | PCM restarting, capture pointer stalled, or dead capture stream (G24) | Check `audit/pw-err-watch --once`, `pw-top`, `journalctl --user -u pipewire`; power-cycle/replug the device or restart the app |
 | stream connected but SILENT + "started BEFORE the last PipeWire restart" | app's audio engine went stale when PipeWire restarted | The user fully quits + reopens the app. Never kill the user's browser yourself |
 | "opened before the PipeWire restart ..., no audio connection: X, Y" | same: those apps lost their PipeWire connection in the restart | The user fully quits + reopens each one they want sound from |
 | sink MUTED / volume <=2% | mixer | `pactl set-sink-mute <sink> 0` (ask before raising volume) |

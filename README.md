@@ -1,52 +1,94 @@
 # audio-doctor
 
-A diagnostics kit for PipeWire audio on Arch based systems (built for Omarchy Studio). It finds where sound stops, lints PipeWire and WirePlumber configuration, and measures how fit a machine is for realtime audio. It only diagnoses; it does not tune your system unless you explicitly ask.
+A diagnostics kit for PipeWire audio on Arch based systems (built for Omarchy Studio). It finds where sound stops, lints PipeWire and WirePlumber configuration, watches per-node PipeWire errors, and measures realtime audio fitness. It only diagnoses by default; it never changes audio settings or restarts PipeWire unless you explicitly ask.
 
 ## Quickstart
 
 ```bash
-git clone https://github.com/KewkLW/audio-doctor
-cd audio-doctor
-./install.sh
+git clone https://github.com/KewkLW/audio-doctor && cd audio-doctor
+./omarchy-studio install            # install into ~/.local/bin (no sudo) + hardware report
+omarchy-studio status               # show installed tools, watch unit, modules, and hardware
+omarchy-studio doctor               # ~3 s passive check: prints VERDICT: first, then config-audit
+omarchy-studio undo                 # remove everything installed (keeps your saved data)
 ```
 
-Then run:
+Make sure `~/.local/bin` is on your `PATH`. Every command supports `-h` / `--help` (exit 0 without touching audio or starting a run) and `--json` for machine-readable output.
 
-```bash
-audio-doctor                        # ~3 s passive check: prints VERDICT: first
-omarchy-audio-audit --quick         # ~4 min realtime fitness + power audit (1 sudo prompt; add --no-root to skip sudo)
-```
+**Alpha testers:** please test `omarchy-studio install`, `omarchy-studio status`, `omarchy-studio doctor`, `omarchy-audio-audit --quick`, and `omarchy-studio undo`, and share any traceback, missing dependency, unexpected warning, or generated HTML report.
 
-Every command supports `-h` / `--help` and exits cleanly without touching audio or starting a run.
+## omarchy-studio
 
-**Alpha testers:** please test install, `audio-doctor`, `config-audit`, `omarchy-audio-audit --quick`, and `./uninstall.sh`, and share any traceback, missing dependency, unexpected warning, or generated HTML report.
+`omarchy-studio` is the single front end for installing, checking, and removing the kit.
+
+| Command | What it does |
+|---|---|
+| `omarchy-studio install [--start\|--no-start] [--force] [--link]` | Runs `install.sh` from this checkout (no sudo), then prints the first-run hardware report. |
+| `omarchy-studio undo` | Runs `uninstall.sh`: removes everything `install.sh` placed and keeps your data in `~/.local/state/omarchy-studio/`. |
+| `omarchy-studio status` | Shows what is installed (manifest, commands, watch unit, modules) and the detected hardware. |
+| `omarchy-studio detect` | Runs the read-only first-run hardware report: audio interfaces, CPU P-core / E-core topology, and GPU. |
+| `omarchy-studio doctor [--audit]` | Runs `audio-doctor` (passive live diagnosis, plays nothing) then `config-audit`. `--audit` runs `config-audit` only. |
+| `omarchy-studio update [--apply]` | Shows version, git state against the local upstream ref (no fetch, no pull), and the migration registry. `--apply` runs pending migrations. |
+| `omarchy-studio help` | Prints usage and exits 0 (same as `-h` / `--help`, accepted before or after a command). |
+
+Pass `--json` in any position for machine-readable JSON on stdout. Exit codes: `0` ok, `1` finding or failed step, `2` bad usage (nothing was run). `status`, `detect`, `doctor`, and `update` never change audio settings; `install` and `undo` never use sudo.
 
 ## The tools
 
 | Command | What it does |
 |---|---|
-| `audio-doctor` | Walks the audio chain (services, hardware, routing, real signal levels, device, stale apps) and prints a `VERDICT:` line naming the first broken hop. Takes about 3 seconds. Start here for any "no sound" problem. |
-| `config-audit` | Reads every PipeWire and WirePlumber drop-in and compares it with the running graph. Reports config traps that break audio later (loopbacks that never relink, missing targets, files that do not parse). |
+| `omarchy-studio` | Single front end for `install`, `undo`, `status`, `detect`, `doctor`, and `update`. |
+| `audio-doctor` | Walks the audio chain (services, hardware, routing, real signal levels, dead-capture detection, optional device state, stale apps) and prints `VERDICT:` first. Takes ~3 s, passive by default. Start here for any "no sound" problem. |
+| `config-audit` | Reads every PipeWire and WirePlumber drop-in via `spa-json-dump` and compares it with the running graph. Reports config traps that break audio later (loopbacks that never relink, missing targets, files that do not parse). |
 | `whatis` | Names the real app behind a generic process name (browser web apps, Wine/Proton, AppImage, Electron, Flatpak, scripts) and flags apps that lost audio after a PipeWire restart. |
-| `omarchy-audio-audit` | Measures realtime fitness: timer latency with and without CPU sleep states, xruns per buffer size, power settings that hurt audio. Writes a JSON file and an HTML report. Full run about 12 minutes, `--quick` about 4. |
-| `omarchy-audio-watch` | Background monitor: every 30 s it logs CPU, NVMe, PipeWire xruns, and NVIDIA GPU metrics if present. `omarchy-audio-watch report out.html` turns the log into a page with charts. Runs as a user service once you start it. |
-| `footprint` | `footprint NAME` snapshots CPU, memory, threads and the PipeWire graph; `footprint compare A B` shows the difference (for example before and after loading a DAW project). |
+| `omarchy-audio-audit` | Measures realtime fitness: timer latency with and without CPU sleep states, xruns per buffer size, power settings, and disk wake latency. Writes `audit.json` and `report.html`. Full run ~12 min, `--quick` ~4 min. `status` and `report [ID]` inspect saved runs read-only (no audio, no sudo). |
+| `omarchy-audio-watch` | Background monitor: every 30 s it logs CPU, NVMe, PipeWire xruns, and NVIDIA GPU metrics if present. Supports `run [--interval 30]`, `status`, `event "text"`, and `report [OUT.html] [--since 'YYYY-MM-DD HH:MM']`. Runs as a user service once started. |
+| `footprint` | `footprint NAME [--secs 30]` snapshots CPU, memory, threads, and the PipeWire graph; `footprint compare A B` shows the delta (for example before and after loading a DAW project); `footprint list` (or `status`) lists saved snapshots. |
+| `audit/pw-err-watch` | Read-only per-node PipeWire `ERR` watcher backed by `pw-top -b -n 2`. Skips unmeasured rows (`W/Q` of `???` or `---`) so initial frames never cause fake `ERR=0` resets, re-baselines cleanly when nodes vanish and reappear, and gates RME nodes on `modules/rme-adi2/detect`. Options: `--once`, `--count N`, `--interval SECS` (default `2.0`), `--json`. |
 
-All six commands accept `-h` / `--help` (exit 0 without running) and reject unknown flags with usage on stderr (exit 2). Run without options, `audio-doctor` and `config-audit` only read and measure; `--fix` (both) relinks streams and `--tone` (`audio-doctor`) plays a quiet test tone.
+All commands accept `-h` / `--help` (exit 0 without running) and reject unknown flags with usage on stderr (exit 2). Run without options, `audio-doctor` and `config-audit` only read and measure; `--fix` (both) relinks streams whose target is present, `--secs N` (`audio-doctor`) sets the metering window (default `1.0`), and `--tone` (`audio-doctor`) plays a quiet test tone.
+
+## Machine-readable output (`--json`)
+
+Every kit command supports `--json` on stdout:
+
+```bash
+omarchy-studio --json status                        # also works with install, undo, detect, doctor, update
+audio-doctor --json                                 # full hop-by-hop JSON report (or --audit --json)
+config-audit --json                                 # drop-in list + findings JSON
+whatis --json                                       # defaults to --audio; also accepts PID|NAME, --gui, --audio
+omarchy-audio-audit status --json                   # saved audit summary (bare --json runs status --json)
+omarchy-audio-audit report [ID] --json              # JSON summary of latest or named audit
+omarchy-audio-watch status --json                   # watcher status + latest sample (bare --json runs status --json)
+omarchy-audio-watch report [--since ...] --json     # JSON summary (optionally also writes OUT.html)
+omarchy-audio-watch event "note" --json             # append event marker and print JSON
+footprint list --json                               # list snapshots (bare --json runs list --json; also NAME / compare A B)
+audit/pw-err-watch --once --json                    # single JSON report (--count N for N polls; omit for streaming JSON lines)
+```
+
+## Dead-capture detection (G24)
+
+`audio-doctor` distinguishes a stalled or restarting PCM capture stream from ordinary silence (`SILENT`, peak below `-90 dBFS`):
+
+- During metering, `audio-doctor` checks PipeWire nodes stuck in `ERROR` state and samples `pw-record` byte counts midway through the `--secs` window.
+- If a capture exits early, logs a capture error, records 0 bytes, stalls without advancing, or advances far below the expected frame rate, `audio-doctor` raises a `[BREAK] capture` finding, displays `DEAD (capture stalled)` in the level column, and records `capture_status: "dead_capture"` with `capture_frames` and `capture_reason` in `--json`.
+- Pair this with `audit/pw-err-watch --once` (or `--count 5`) to see whether per-node PipeWire `ERR` counters are climbing.
 
 ## Install
 
-`./install.sh` needs no sudo and never installs packages. It places:
+`omarchy-studio install` runs `./install.sh` and then prints the first-run hardware report. `./install.sh` needs no sudo and never installs packages. It places:
 
-- the six commands in `~/.local/bin` (copies; `./install.sh --link` makes symlinks to the checkout instead)
+- `omarchy-studio` in `~/.local/bin/omarchy-studio` (always a symlink to this checkout so it can find `install.sh` and `uninstall.sh`)
+- the six kit commands (`audio-doctor`, `config-audit`, `whatis`, `omarchy-audio-audit`, `omarchy-audio-watch`, `footprint`) in `~/.local/bin` (copies; `--link` makes symlinks to the checkout instead)
 - `omarchy-audio-watch.service` in `~/.config/systemd/user/`, installed but **not started**
 - the agent skill in `~/.claude/skills/audio-doctor/SKILL.md` (only used by Claude Code; harmless otherwise)
 - the device modules from `modules/` in `~/.local/share/audio-doctor/modules/`
 - a manifest of all of the above in `~/.local/share/audio-doctor/install-manifest`
 
-It honours `XDG_CONFIG_HOME` and `XDG_DATA_HOME`. `--bindir DIR` puts the commands in DIR instead (device modules are told the bin dir via `XDG_BIN_HOME`). If a file it wants to place already exists and was not placed by it, or was placed by it and changed since, it leaves that file alone, says so and exits 1 (`--force` replaces it). A module whose files were not all placed by this run is not run at all. If a required tool is missing it still installs, prints the pacman package to add and exits 1.
+`audit/pw-err-watch` can be run directly from the checkout (`./audit/pw-err-watch`).
 
-It ends with `Done.` and exit 0 only when everything was placed (and, with `--start`, the service started). Otherwise it lists what failed or was left alone, says `Install INCOMPLETE` and exits 1; what it did place is in the manifest, so `./uninstall.sh` still removes it.
+`install.sh` honours `XDG_CONFIG_HOME` and `XDG_DATA_HOME`. `--bindir DIR` puts the commands in `DIR` instead (device modules are told the bin dir via `XDG_BIN_HOME`). If a file it wants to place already exists and was not placed by it, or was placed by it and changed since, it leaves that file alone, says so, and exits 1 (`--force` replaces it). A module whose files were not all placed by this run is not run at all. If a required tool is missing it still installs, prints the `pacman` package to add, and exits 1.
+
+It ends with `Done.` and exit 0 only when everything was placed (and, with `--start`, the service started). Otherwise it lists what failed or was left alone, says `Install INCOMPLETE`, and exits 1; what it did place is in the manifest, so `omarchy-studio undo` / `./uninstall.sh` still removes it.
 
 To start the background watch service, answer yes at the prompt, pass `--start`, or later run:
 
@@ -77,10 +119,10 @@ The installer checks these and prints the `pacman` command for anything missing.
 ## Uninstall
 
 ```bash
-./uninstall.sh
+omarchy-studio undo
 ```
 
-It stops and disables the watch service, runs `disable` for each module it installed (only when that `disable` is still the file it placed), then removes the files in the manifest (the copied commands, their Python bytecode, the unit, the skill, the modules). Files you edited after install are kept and listed. If a module's `disable` fails, that module's installed copy stays, the manifest is rewritten to what remains on disk and it exits 1; fix the cause and run `./uninstall.sh` again. It never deletes your results in `~/.local/state/omarchy-studio/` (audit reports, watch logs, footprints) or any report you saved elsewhere.
+You can also run `./uninstall.sh` directly from the checkout. It stops and disables the watch service, runs `disable` for each module it installed (only when that `disable` is still the file it placed), then removes the files in the manifest (the installed commands, the `omarchy-studio` link, Python bytecode, the unit, the skill, and the modules). Files you edited after install are kept and listed. If a module's `disable` fails, that module's installed copy stays, the manifest is rewritten to what remains on disk, and it exits 1; fix the cause and run `omarchy-studio undo` again. It never deletes your results in `~/.local/state/omarchy-studio/` (audit reports, watch logs, footprints) or any report you saved elsewhere.
 
 ## What the kit changes on your system
 
@@ -92,11 +134,11 @@ Actions that change runtime state only happen when you explicitly invoke them:
 - `audio-doctor --tone` plays a quiet 440 Hz tone (at -30 dBFS) into the default output.
 - `omarchy-audio-audit` tests PipeWire buffer sizes one at a time during its sweep and restores the original value on every exit path. It plays a silent stream and adds CPU load (`stress-ng`) while it measures. It refuses the sweep while a DAW is connected.
 - The watch service, once started, samples every 30 s at low priority and writes to `~/.local/state/omarchy-studio/watch/`.
-- A device module that detects its device at install time places its config drop-ins. New PipeWire configuration takes effect at the next PipeWire start; nothing in the kit restarts PipeWire. `uninstall.sh` removes those pieces.
+- A device module that detects its device at install time places its config drop-ins. New PipeWire configuration takes effect at the next PipeWire start; nothing in the kit restarts PipeWire. `omarchy-studio undo` / `uninstall.sh` removes those pieces.
 
 ## The one sudo prompt
 
-Only `omarchy-audio-audit` uses sudo, once per run, for its read-only root latency probes: `cyclictest`, `rtla` timerlat, `turbostat` and `lspci` (to read PCIe power states). The root helper only measures; it changes nothing.
+Only `omarchy-audio-audit` uses sudo, once per run, for its read-only root latency probes: `cyclictest`, `rtla` timerlat, `turbostat`, and `lspci` (to read PCIe power states). The root helper only measures; it changes nothing.
 
 - **Interactive terminal (default):** runs `sudo -v` once on your terminal so you can enter your password (or use PAM push / fingerprint), then launches the root helper without prompting again.
 - **Unattended modes:** `--sudo ntfy` uses non-interactive PAM push approval; `--sudo keyring` reads the password from the desktop keyring via `secret-tool`.
@@ -108,18 +150,21 @@ No other command and neither install script uses sudo.
 
 Everything works on any PipeWire system. The RME ADI-2 Pro module adds hardware checks only when the device is present on USB.
 
-- Without the device: every tool runs; RME checks are skipped and no RME errors appear.
+- Without the device: every tool runs; RME checks and RME nodes in `audit/pw-err-watch` are skipped and no RME errors appear.
 - With the device: `audio-doctor` reads device state (mute, volume, output source, faults) and `omarchy-audio-audit` checks auto-standby. Both use the separate `adi2` CLI from [adi2-control](https://github.com/KewkLW/adi2-control) when installed on your `PATH`.
-- The RME module in `modules/rme-adi2/` is enabled by `install.sh` when the device is plugged in at install time (run `./install.sh` again if you plug it in later). Its `studio-keepalive` helper uses a fail-safe read-only MIDI status pulse and never modifies `device.auto_standby`.
+- The RME module in `modules/rme-adi2/` is enabled by `install.sh` when the device is plugged in at install time (run `omarchy-studio install` again if you plug it in later). Its `studio-keepalive` helper uses a fail-safe read-only MIDI status pulse and never modifies `device.auto_standby`.
 
 ## Testing
 
 ```bash
 tests/install-roundtrip.sh [cycles]
 python3 -I tests/test_cli_safety.py
+python3 -I tests/test_json_output.py
+python3 -I tests/test_audio_doctor_hardening.py
+python3 -I tests/test_omarchy_studio.py
 ```
 
-`tests/install-roundtrip.sh` installs into throwaway `HOME` directories under `/tmp`, verifies manifests, runs installed commands in safe no-audio modes, tests failure and interrupt paths, uninstalls cleanly, and proves your real home install is untouched. `tests/test_cli_safety.py` checks `--help`, unknown flags, RME gating, and generic hardware/watch behavior offline.
+`tests/install-roundtrip.sh` installs into throwaway `HOME` directories under `/tmp`, verifies manifests, runs installed commands in safe no-audio modes, tests failure and interrupt paths, uninstalls cleanly, and proves your real home install is untouched. The Python suites test `--help`, unknown flags, `--json` output, G24 dead-capture classification, `pw-err-watch` parsing and re-baselining, `omarchy-studio` subcommands, and RME gating offline.
 
 ## License
 
