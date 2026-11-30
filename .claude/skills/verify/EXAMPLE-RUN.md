@@ -1,10 +1,10 @@
 # Example run: the no-audio tier on this branch
 
 A recorded run of the no-audio block in `SKILL.md`, so a reader (and the reviewer) can see what a
-passing run looks like and that every step really ran. Recorded on `b26-phase-0-5-update-audio-doctor-claude` (the branch
-that added the interpreter resolution, the `omarchy-studio` and `audit/pw-err-watch` steps and the
-step 5 JSON checks), from its worktree root, with the block extracted unedited from `SKILL.md` exactly
-as its "The block" section says:
+passing run looks like and that every step really ran. Recorded on `b32-audio-doctor-add-23-first-run-and-in` (the branch
+that added `omarchy-studio first-run --no-audio --json` (5h) and `omarchy-studio install --install-deps --dry-run --json` (5i)
+to the no-audio tier while keeping the interpreter resolution and G37 safety intact), from its worktree root,
+with the block extracted unedited from `SKILL.md` exactly as its "The block" section says:
 
 ```bash
 F=$(mktemp) && trap 'rm -f -- "$F"' EXIT
@@ -15,12 +15,11 @@ else systemd-run --user --scope -q -p TasksMax=2000 timeout 600 bash "$F" >run.t
 ```
 
 Before the runs the extract was checked with `head -3` (begin marker and recursion guard) and the
-self-reference grep (no hits), and the extracted file (90 lines) was read top to bottom after the runs:
+self-reference grep (no hits), and the extracted file (92 lines) was checked top to bottom:
 nothing in it reads `SKILL.md` or starts itself. A fresh extract from the committed `SKILL.md` is
 byte-identical to the file that ran. It ran under the 2000 task cap and the 10 minute timeout and printed `block exit 0`;
-a second run (same command) gave the same 36 PASS lines (summaries identical) and `block exit 0`.
-The output below is the second run. The cap was checked to hold: the same scope with `TasksMax=5`
-around a loop of 10 background `sleep` jobs gave `fork: retry: Resource temporarily unavailable`.
+a second run (same command) gave the same 38 PASS lines (summaries identical) and `block exit 0`.
+The output below is the second run.
 
 ## Why the interpreters are resolved first
 
@@ -46,7 +45,7 @@ step 3 prints is written as `<checkout>`.
 
 Expected non-zero exits: 6a `detect` exits 1 (stub lsusb: device absent); 4e, 4i, 4n, 4p, 4r, 4u and
 4w exit 2 (unknown flag). `config-audit` and `audio-doctor --audit` (4f, 4j) may exit 1 on a BREAK in
-the live config; here they exited 0. The JSON steps (4g, 4k, 5a to 5g) print `command exit N` first:
+the live config; here they exited 0. The JSON steps (4g, 4k, 5a to 5i) print `command exit N` first:
 that is the tool's own exit code, which the step reports. Step 5 prints only the command name and the
 key count of each JSON object, never its values.
 
@@ -224,12 +223,12 @@ for f in sys.argv[1:]: ast.parse(open(f).read(), f) audio-doctor audit/footprint
    exit 2
 
 == 4s tests/test_cli_safety.py: python3 -I <worktree>/tests/test_cli_safety.py
-   | ........
+   | .........
    | ----------------------------------------------------------------------
-   | Ran 8 tests in 0.571s
+   | Ran 9 tests in 0.925s
    | ...
    | OK
-   | /tmp/ad-watch-rep-htmhu4da/report.html
+   | /tmp/ad-watch-rep-34691e4k/report.html
    exit 0
 
 == 4t omarchy-studio --help: <worktree>/omarchy-studio --help
@@ -237,8 +236,8 @@ for f in sys.argv[1:]: ast.parse(open(f).read(), f) audio-doctor audit/footprint
    | 
    | Commands:
    | ...
-   | Exit: 0 ok, 1 a finding or a failed step, 2 bad usage (nothing was run).
-   | status, detect, doctor and update never change audio settings. install and undo never use sudo.
+   | status, detect, first-run, doctor and update never change audio settings. undo never uses sudo; install
+   | uses it only for the one pacman command of --install-deps without --dry-run.
    exit 0
 
 == 4u omarchy-studio --no-such-flag: <worktree>/omarchy-studio --no-such-flag
@@ -246,8 +245,8 @@ for f in sys.argv[1:]: ast.parse(open(f).read(), f) audio-doctor audit/footprint
    | usage: omarchy-studio [--json] COMMAND [options]
    | 
    | ...
-   | Exit: 0 ok, 1 a finding or a failed step, 2 bad usage (nothing was run).
-   | status, detect, doctor and update never change audio settings. install and undo never use sudo.
+   | status, detect, first-run, doctor and update never change audio settings. undo never uses sudo; install
+   | uses it only for the one pacman command of --install-deps without --dry-run.
    exit 2
 
 == 4v audit/pw-err-watch --help: <worktree>/audit/pw-err-watch --help
@@ -303,6 +302,16 @@ for f in sys.argv[1:]: ast.parse(open(f).read(), f) audio-doctor audit/footprint
    | JSON object, command whatis, 6 keys
    exit 0
 
+== 5h omarchy-studio first-run --no-audio --json: bash -c want=$1; shift; o=$("$@"); r=$?; echo "command exit $r"; printf "%s\n" "$o" | python3 -I -c "import json,sys; d=json.load(sys.stdin); assert isinstance(d, dict) and d.get(\"command\") == sys.argv[1], \"command is not \" + sys.argv[1]; print(\"JSON object, command\", d[\"command\"] + \",\", len(d), \"keys\")" "$want" || { echo "not the expected JSON"; exit 3; }; exit $r _ first-run <worktree>/omarchy-studio first-run --no-audio --json
+   | command exit 0
+   | JSON object, command first-run, 8 keys
+   exit 0
+
+== 5i omarchy-studio install --install-deps --dry-run --json: bash -c want=$1; shift; o=$("$@"); r=$?; echo "command exit $r"; printf "%s\n" "$o" | python3 -I -c "import json,sys; d=json.load(sys.stdin); assert isinstance(d, dict) and d.get(\"command\") == sys.argv[1], \"command is not \" + sys.argv[1]; print(\"JSON object, command\", d[\"command\"] + \",\", len(d), \"keys\")" "$want" || { echo "not the expected JSON"; exit 3; }; exit $r _ install <worktree>/omarchy-studio install --install-deps --dry-run --json
+   | command exit 0
+   | JSON object, command install, 3 keys
+   exit 0
+
 == 6a rme-adi2/detect (expect 1): <worktree>/modules/rme-adi2/detect
    | 
    exit 1
@@ -348,6 +357,8 @@ for f in sys.argv[1:]: ast.parse(open(f).read(), f) audio-doctor audit/footprint
   PASS 5e omarchy-audio-watch status --json (exit 0)
   PASS 5f omarchy-audio-audit status --json (exit 0)
   PASS 5g whatis --json 1 (one pid) (exit 0)
+  PASS 5h omarchy-studio first-run --no-audio --json (exit 0)
+  PASS 5i omarchy-studio install --install-deps --dry-run --json (exit 0)
   PASS 6a rme-adi2/detect (expect 1) (exit 1)
   PASS 7 guard stubs unused (exit 0)
 NO-AUDIO TIER GREEN
