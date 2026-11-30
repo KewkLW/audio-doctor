@@ -1,0 +1,785 @@
+#!/usr/bin/env python3
+"""omarchy-studio-freeze: studio-safe update freeze and version-bundle audit.
+
+Subcommands:
+  status                     show the timed freeze (advisory), its expiry, the held
+                             package list, drift since the freeze started, and the
+                             installed versions of the audio-critical stack (kernel,
+                             pipewire, wireplumber, wine, yabridge, nvidia).
+  freeze [--days N] [--dry-run]
+                             record a timed freeze in
+                             $XDG_STATE_HOME/omarchy-studio/freeze.state.json and print
+                             the exact pacman IgnorePkg / --ignore and snapper
+                             pre/post commands for you to run yourself.
+  unfreeze [--dry-run]       remove the freeze state and print the commands that undo it.
+  snapshot-versions          record every installed package version under
+                             $XDG_STATE_HOME/omarchy-studio/version-snapshots/.
+  bundle-diff [--previous]   compare the newest snapshot with the installed versions
+                             (or with the snapshot before it) and flag audio-stack drift.
+
+Hard safety guarantees:
+- NEVER modifies /etc/pacman.conf or anything else outside $XDG_STATE_HOME/omarchy-studio.
+- NEVER runs sudo, snapper or a pacman transaction. The only external commands are the
+  read-only queries 'pacman -Q' and 'uname -r'.
+- The freeze is advisory: nothing is held until you apply the printed IgnorePkg line or
+  pass the printed --ignore list to pacman yourself.
+- Plays no audio, touches no device, never restarts PipeWire.
+"""
+import datetime
+import json
+import os
+import re
+import shutil
+import subprocess as sp
+import sys
+import tempfile
+
+PROG = "omarchy-studio-freeze"
+SCHEMA = "omarchy-studio.freeze.v1"
+STATE_SCHEMA = "omarchy-studio.freeze-state.v1"
+SNAPSHOT_SCHEMA = "omarchy-studio.version-snapshot.v1"
+
+STATE_NAME = "freeze.state.json"
+SNAPSHOT_DIR = "version-snapshots"
+SNAPSHOT_KEEP = 30
+
+DEFAULT_DAYS = 7
+MIN_DAYS = 1
+MAX_DAYS = 365
+
+SNAPPER_CONFIG = "root"
+PACMAN_CONF = "/etc/pacman.conf"
+
+# Audio-critical families. Whole families are held together: holding half of a split
+# package (pipewire without pipewire-pulse, nvidia-utils without the module) breaks -Syu.
+FAMILIES = (
+    ("kernel", re.compile(r"^linux(-(?!firmware|api-headers|tools|docs)[a-z0-9]+)*$")),
+    ("pipewire", re.compile(r"^(lib32-)?(lib)?pipewire(-[a-z0-9.+-]+)?$|^gst-plugin-pipewire$")),
+    ("wireplumber", re.compile(r"^(lib)?wireplumber(-[a-z0-9.+-]+)?$")),
+    ("wine", re.compile(r"^wine(-[a-z0-9.+-]+)?$")),
+    ("yabridge", re.compile(r"^yabridge(ctl)?(-[a-z0-9.+-]+)?$")),
+    ("nvidia", re.compile(r"^(lib32-)?(opencl-)?nvidia(-[a-z0-9.+-]+)?$")),
+)
+FAMILY_NAMES = tuple(f for f, _ in FAMILIES)
+
+ADVISORY_NOTE = (
+    "The freeze is advisory: nothing is held until you add the IgnorePkg line to "
+    f"{PACMAN_CONF} yourself or pass the --ignore list to pacman. This tool never "
+    "edits pacman.conf and never runs sudo, pacman transactions or snapper."
+)
+
+USAGE = f"""usage: {PROG} [--json] COMMAND [options]
+
+Commands:
+  status                       timed freeze (advisory), expiry, held packages, drift
+                               since the freeze, and installed audio-stack versions
+                               (kernel, pipewire, wireplumber, wine, yabridge, nvidia)
+  freeze [--days N] [--dry-run]
+                               record a timed freeze (default {DEFAULT_DAYS} days, {MIN_DAYS} to {MAX_DAYS})
+                               in $XDG_STATE_HOME/omarchy-studio/{STATE_NAME} and
+                               print the pacman IgnorePkg / --ignore and snapper
+                               pre/post commands for you to run; freezing again while
+                               frozen extends the expiry and keeps the baseline
+  unfreeze [--dry-run]         remove the freeze state and print the undo commands
+  snapshot-versions            record all installed package versions
+  bundle-diff [--previous]     compare the newest snapshot with the installed versions
+                               (or, with --previous, with the snapshot before it) and
+                               flag audio-stack drift
+
+Options:
+  --json             strict RFC 8259 JSON output (any position)
+  --dry-run          preview freeze or unfreeze without writing anything
+  -h, --help         print this usage and exit 0 (any position)
+
+Never edits {PACMAN_CONF}, never runs sudo, snapper or a pacman transaction. The
+only commands run are the read-only 'pacman -Q' and 'uname -r'.
+
+Exit: 0 ok (drift is reported, not an error), 1 error (pacman unreadable, corrupt
+state, no snapshot to compare), 2 bad usage (nothing was run).
+"""
+
+COMMANDS = {
+    "status": set(),
+    "freeze": {"--dry-run", "--days"},
+    "unfreeze": {"--dry-run"},
+    "snapshot-versions": set(),
+    "bundle-diff": {"--previous"},
+}
+
+
+class UsageError(Exception):
+    pass
+
+
+class StateError(Exception):
+    pass
+
+
+def _parse_days(raw):
+    if not re.fullmatch(r"[0-9]+", raw or ""):
+        raise UsageError(f"--days needs a whole number of days, got {raw!r}")
+    n = int(raw)
+    if not MIN_DAYS <= n <= MAX_DAYS:
+        raise UsageError(f"--days must be between {MIN_DAYS} and {MAX_DAYS}, got {n}")
+    return n
+
+
+def parse_args(argv):
+    """-> (cmd, opts dict, json_flag, help_flag). Raises UsageError on bad CLI."""
+    js = False
+    hp = False
+    cmd = None
+    opts = {}
+    i = 0
+    argv = list(argv)
+    while i < len(argv):
+        arg = argv[i]
+        i += 1
+        if arg == "--json":
+            js = True
+        elif arg in ("-h", "--help"):
+            hp = True
+        elif cmd is None and not arg.startswith("-"):
+            if arg not in COMMANDS:
+                raise UsageError(f"unknown command: {arg}")
+            cmd = arg
+        elif cmd is None:
+            raise UsageError(f"unknown option: {arg}")
+        elif "--days" in COMMANDS[cmd] and (arg == "--days" or arg.startswith("--days=")):
+            if "--days" in opts:
+                raise UsageError("--days given twice")
+            if arg == "--days":
+                if i >= len(argv):
+                    raise UsageError("--days needs a value")
+                raw = argv[i]
+                i += 1
+            else:
+                raw = arg.split("=", 1)[1]
+            opts["--days"] = _parse_days(raw)
+        elif arg in COMMANDS[cmd] and arg != "--days":
+            opts[arg] = True
+        else:
+            raise UsageError(f"unknown argument for {cmd}: {arg}")
+    if not hp and cmd is None:
+        raise UsageError(
+            "missing command (expected: status, freeze, unfreeze, snapshot-versions, bundle-diff)"
+        )
+    return cmd, opts, js, hp
+
+
+def resolve_paths(env=None):
+    env = os.environ if env is None else env
+    home = env.get("HOME") or os.path.expanduser("~")
+    xdg_state = env.get("XDG_STATE_HOME") or os.path.join(home, ".local", "state")
+    state_dir = os.path.join(xdg_state, "omarchy-studio")
+    return {
+        "home": home,
+        "state_dir": state_dir,
+        "state": os.path.join(state_dir, STATE_NAME),
+        "snapshots": os.path.join(state_dir, SNAPSHOT_DIR),
+    }
+
+
+def tilde(path, home=None):
+    """Replace the user's home prefix with '~' so private paths never leak."""
+    h = home if home is not None else (os.environ.get("HOME") or "")
+    if not isinstance(path, str) or not h or h == "/":
+        return path
+    return re.sub(re.escape(h.rstrip("/")) + r"(?=/|$)", "~", path)
+
+
+def _now():
+    return datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+
+
+def _iso(dt):
+    return dt.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_iso(raw):
+    if not isinstance(raw, str):
+        raise ValueError("timestamp is not a string")
+    return datetime.datetime.strptime(raw, "%Y-%m-%dT%H:%M:%SZ").replace(
+        tzinfo=datetime.timezone.utc
+    )
+
+
+def emit_json(payload):
+    print(json.dumps(payload, indent=2, allow_nan=False, sort_keys=False))
+
+
+def _atomic_write_json(path, payload):
+    parent = os.path.dirname(path)
+    os.makedirs(parent, exist_ok=True)
+    data = (json.dumps(payload, indent=2, allow_nan=False) + "\n").encode("utf-8")
+    fd, tmp_path = tempfile.mkstemp(prefix=".freeze-tmp-", dir=parent)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+# ---------------------------------------------------------------- system reads (read-only)
+
+def read_installed(timeout=30):
+    """Run read-only 'pacman -Q'. -> (dict name->version, error or None)."""
+    exe = shutil.which("pacman")
+    if not exe:
+        return None, "pacman not found on PATH"
+    try:
+        p = sp.run([exe, "-Q"], capture_output=True, text=True, timeout=timeout)
+    except (OSError, sp.SubprocessError) as exc:
+        return None, f"pacman -Q failed: {exc}"
+    if p.returncode != 0:
+        msg = (p.stderr or "").strip().splitlines()
+        return None, f"pacman -Q exited {p.returncode}" + (f": {msg[0]}" if msg else "")
+    pkgs = {}
+    for line in p.stdout.splitlines():
+        parts = line.split()
+        if len(parts) == 2:
+            pkgs[parts[0]] = parts[1]
+    return pkgs, None
+
+
+def read_running_kernel(timeout=5):
+    """Run 'uname -r' only (never -a or -n: those include the host name)."""
+    exe = shutil.which("uname")
+    if not exe:
+        return None
+    try:
+        p = sp.run([exe, "-r"], capture_output=True, text=True, timeout=timeout)
+    except (OSError, sp.SubprocessError):
+        return None
+    out = (p.stdout or "").strip()
+    return out if p.returncode == 0 and out else None
+
+
+def family_of(name):
+    for fam, rx in FAMILIES:
+        if rx.match(name):
+            return fam
+    return None
+
+
+def audio_stack(pkgs):
+    """-> {family: {name: version}} for every family (empty dict if none installed)."""
+    out = {fam: {} for fam in FAMILY_NAMES}
+    for name in sorted(pkgs or {}):
+        fam = family_of(name)
+        if fam:
+            out[fam][name] = pkgs[name]
+    return out
+
+
+def held_names(stack):
+    return sorted(n for fam in FAMILY_NAMES for n in stack.get(fam, {}))
+
+
+# ---------------------------------------------------------------- freeze state
+
+def load_state(path):
+    """-> state dict or None when absent. Raises StateError when corrupt or foreign."""
+    try:
+        with open(path, "rb") as fh:
+            raw = fh.read()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise StateError(f"cannot read {path}: {exc}")
+    try:
+        st = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise StateError(f"{path} is not valid JSON ({exc})")
+    if not isinstance(st, dict) or st.get("schema") != STATE_SCHEMA:
+        raise StateError(f"{path} is not an {PROG} state file (schema {STATE_SCHEMA} expected)")
+    try:
+        _parse_iso(st.get("created_at"))
+        _parse_iso(st.get("expires_at"))
+    except ValueError as exc:
+        raise StateError(f"{path} has a bad timestamp ({exc})")
+    held = st.get("held")
+    base = st.get("baseline")
+    if not isinstance(held, list) or not all(isinstance(x, str) for x in held):
+        raise StateError(f"{path} has a bad held list")
+    if not isinstance(base, dict) or not all(
+        isinstance(k, str) and (v is None or isinstance(v, str)) for k, v in base.items()
+    ):
+        raise StateError(f"{path} has a bad baseline")
+    return st
+
+
+def freeze_view(st, now):
+    if st is None:
+        return {"present": False, "active": False, "expired": False}
+    exp = _parse_iso(st["expires_at"])
+    remaining = int((exp - now).total_seconds())
+    return {
+        "present": True,
+        "active": remaining > 0,
+        "expired": remaining <= 0,
+        "created_at": st["created_at"],
+        "expires_at": st["expires_at"],
+        "seconds_remaining": max(remaining, 0),
+        "days": st.get("days"),
+        "held": list(st["held"]),
+        "advisory": True,
+    }
+
+
+def drift_since(baseline, pkgs):
+    """Packages whose installed version differs from the recorded baseline."""
+    if pkgs is None:
+        return []
+    out = []
+    for name in sorted(baseline):
+        was = baseline[name]
+        now = pkgs.get(name)
+        if was != now:
+            out.append({"name": name, "family": family_of(name), "from": was, "to": now,
+                        "change": _change_kind(was, now)})
+    return out
+
+
+def _change_kind(was, now):
+    if was is None:
+        return "added"
+    if now is None:
+        return "removed"
+    return "changed"
+
+
+def render_freeze_commands(held):
+    ign = ",".join(held)
+    return {
+        "pacman_conf_line": "IgnorePkg = " + " ".join(held),
+        "pacman_conf_hint": f"add under [options] in {PACMAN_CONF} by hand to hold them on every update",
+        "snapper_pre": (
+            f"sudo snapper -c {SNAPPER_CONFIG} create --type pre --cleanup-algorithm number "
+            '--print-number --description "omarchy-studio pre-update"'
+        ),
+        "update": f"sudo pacman -Syu --ignore {ign}",
+        "snapper_post": (
+            f"sudo snapper -c {SNAPPER_CONFIG} create --type post --pre-number <N> "
+            '--cleanup-algorithm number --description "omarchy-studio post-update"'
+        ),
+    }
+
+
+def render_unfreeze_commands(held):
+    return {
+        "pacman_conf_line_to_remove": "IgnorePkg = " + " ".join(held) if held else None,
+        "pacman_conf_hint": f"if you added it, delete that IgnorePkg line from {PACMAN_CONF} by hand",
+        "snapper_pre": (
+            f"sudo snapper -c {SNAPPER_CONFIG} create --type pre --cleanup-algorithm number "
+            '--print-number --description "omarchy-studio pre-update"'
+        ),
+        "update": "sudo pacman -Syu",
+        "snapper_post": (
+            f"sudo snapper -c {SNAPPER_CONFIG} create --type post --pre-number <N> "
+            '--cleanup-algorithm number --description "omarchy-studio post-update"'
+        ),
+    }
+
+
+def snapper_info():
+    return {
+        "on_path": shutil.which("snapper") is not None,
+        "config": SNAPPER_CONFIG,
+        "config_present": os.path.isfile(os.path.join("/etc/snapper/configs", SNAPPER_CONFIG)),
+    }
+
+
+def _err(js, msg, extra=None):
+    if js:
+        payload = {"schema": SCHEMA, "ok": False, "error": msg}
+        payload.update(extra or {})
+        emit_json(payload)
+    else:
+        print(f"{PROG}: {msg}", file=sys.stderr)
+    return 1
+
+
+def _print_commands(cmds, title):
+    print(title)
+    order = ("snapper_pre", "update", "snapper_post")
+    for i, k in enumerate(order, 1):
+        print(f"  {i}. {cmds[k]}")
+    line = cmds.get("pacman_conf_line") or cmds.get("pacman_conf_line_to_remove")
+    if line:
+        print(f"  persistent: {line}")
+        print(f"    ({cmds['pacman_conf_hint']})")
+
+
+# ---------------------------------------------------------------- commands
+
+def cmd_status(js, env=None, now=None):
+    paths = resolve_paths(env)
+    home = paths["home"]
+    now = now or _now()
+    try:
+        st = load_state(paths["state"])
+    except StateError as exc:
+        return _err(js, tilde(str(exc), home))
+    pkgs, perr = read_installed()
+    kernel = read_running_kernel()
+    stack = audio_stack(pkgs) if pkgs is not None else {f: {} for f in FAMILY_NAMES}
+    fz = freeze_view(st, now)
+    drift = drift_since(st["baseline"], pkgs) if st else []
+    payload = {
+        "schema": SCHEMA,
+        "ok": True,
+        "command": "status",
+        "now": _iso(now),
+        "state_file": tilde(paths["state"], home),
+        "freeze": fz,
+        "drift_since_freeze": drift,
+        "kernel_running": kernel,
+        "pacman_error": perr,
+        "audio_stack": stack,
+        "advisory_note": ADVISORY_NOTE,
+    }
+    if js:
+        emit_json(payload)
+        return 0
+    if not fz["present"]:
+        print("freeze: none")
+    elif fz["active"]:
+        days_left = fz["seconds_remaining"] / 86400
+        print(f"freeze: ACTIVE (advisory) until {fz['expires_at']} ({days_left:.1f} days left)")
+    else:
+        print(f"freeze: EXPIRED at {fz['expires_at']} (run '{PROG} unfreeze' to clear it)")
+    if fz["present"]:
+        print(f"  held ({len(fz['held'])}): {' '.join(fz['held'])}")
+        if drift:
+            print(f"  DRIFT since freeze ({len(drift)}):")
+            for d in drift:
+                print(f"    {d['name']}: {d['from'] or '-'} -> {d['to'] or '-'}")
+        elif pkgs is not None:
+            print("  no drift since freeze")
+    print(f"running kernel: {kernel or 'unknown'}")
+    if perr:
+        print(f"installed versions: unavailable ({perr})")
+    else:
+        print("audio stack:")
+        for fam in FAMILY_NAMES:
+            items = stack[fam]
+            if not items:
+                print(f"  {fam:<12} not installed")
+                continue
+            first = True
+            for name, ver in items.items():
+                label = fam if first else ""
+                print(f"  {label:<12} {name} {ver}")
+                first = False
+    print(ADVISORY_NOTE)
+    return 0
+
+
+def cmd_freeze(days, dry_run, js, env=None, now=None):
+    paths = resolve_paths(env)
+    home = paths["home"]
+    now = now or _now()
+    try:
+        old = load_state(paths["state"])
+    except StateError as exc:
+        return _err(js, tilde(str(exc), home) + "; not overwritten")
+    pkgs, perr = read_installed()
+    if pkgs is None:
+        return _err(js, f"cannot read installed packages ({perr}); nothing written")
+    stack = audio_stack(pkgs)
+    held = held_names(stack)
+    if not held:
+        return _err(js, "no audio-stack packages installed; nothing to hold, nothing written")
+    old_view = freeze_view(old, now)
+    extended = bool(old_view["active"])
+    if extended:
+        baseline = dict(old["baseline"])
+        for n in held:
+            baseline.setdefault(n, pkgs.get(n))
+        held = sorted(set(held) | set(old["held"]))
+        created = old["created_at"]
+    else:
+        baseline = {n: pkgs.get(n) for n in held}
+        created = _iso(now)
+    expires = _iso(now + datetime.timedelta(days=days))
+    state = {
+        "schema": STATE_SCHEMA,
+        "created_at": created,
+        "expires_at": expires,
+        "days": days,
+        "held": held,
+        "baseline": baseline,
+        "advisory": True,
+    }
+    if not dry_run:
+        try:
+            _atomic_write_json(paths["state"], state)
+        except OSError as exc:
+            return _err(js, tilde(f"cannot write {paths['state']}: {exc}", home))
+    cmds = render_freeze_commands(held)
+    payload = {
+        "schema": SCHEMA,
+        "ok": True,
+        "command": "freeze",
+        "dry_run": dry_run,
+        "written": not dry_run,
+        "extended": extended,
+        "replaced_expired": bool(old_view["expired"]),
+        "state_file": tilde(paths["state"], home),
+        "state": state,
+        "commands": cmds,
+        "snapper": snapper_info(),
+        "advisory_note": ADVISORY_NOTE,
+    }
+    if js:
+        emit_json(payload)
+        return 0
+    verb = "would freeze" if dry_run else ("extended freeze" if extended else "froze")
+    print(f"{verb}: {len(held)} audio-stack packages until {expires} ({days} days)")
+    print(f"  held: {' '.join(held)}")
+    print(f"  state: {tilde(paths['state'], home)}" + (" (not written: --dry-run)" if dry_run else ""))
+    _print_commands(cmds, "run these yourself for the next update (this tool runs none of them):")
+    print(ADVISORY_NOTE)
+    return 0
+
+
+def cmd_unfreeze(dry_run, js, env=None, now=None):
+    paths = resolve_paths(env)
+    home = paths["home"]
+    now = now or _now()
+    try:
+        st = load_state(paths["state"])
+    except StateError as exc:
+        return _err(js, tilde(str(exc), home) + "; not removed")
+    if st is None:
+        payload = {"schema": SCHEMA, "ok": True, "command": "unfreeze", "dry_run": dry_run,
+                   "was_frozen": False, "removed": False,
+                   "state_file": tilde(paths["state"], home)}
+        if js:
+            emit_json(payload)
+        else:
+            print("no freeze recorded; nothing to undo")
+        return 0
+    if not dry_run:
+        try:
+            os.unlink(paths["state"])
+        except OSError as exc:
+            return _err(js, tilde(f"cannot remove {paths['state']}: {exc}", home))
+    cmds = render_unfreeze_commands(st["held"])
+    payload = {
+        "schema": SCHEMA,
+        "ok": True,
+        "command": "unfreeze",
+        "dry_run": dry_run,
+        "was_frozen": True,
+        "removed": not dry_run,
+        "previous": freeze_view(st, now),
+        "state_file": tilde(paths["state"], home),
+        "commands": cmds,
+        "advisory_note": ADVISORY_NOTE,
+    }
+    if js:
+        emit_json(payload)
+        return 0
+    print(("would remove" if dry_run else "removed") + f" freeze (was until {st['expires_at']})")
+    _print_commands(cmds, "to update normally again (run these yourself):")
+    return 0
+
+
+def _snapshot_files(snap_dir):
+    try:
+        names = os.listdir(snap_dir)
+    except FileNotFoundError:
+        return []
+    return sorted(n for n in names if re.fullmatch(r"\d{8}T\d{6}Z(-\d+)?\.json", n))
+
+
+def _snapshot_sort_key(name):
+    m = re.fullmatch(r"(\d{8}T\d{6}Z)(?:-(\d+))?\.json", name)
+    return (m.group(1), int(m.group(2) or 0))
+
+
+def load_snapshot(path):
+    try:
+        with open(path, "rb") as fh:
+            snap = json.loads(fh.read().decode("utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        raise StateError(f"cannot read snapshot {path} ({exc})")
+    if not isinstance(snap, dict) or snap.get("schema") != SNAPSHOT_SCHEMA:
+        raise StateError(f"{path} is not an {PROG} snapshot")
+    pk = snap.get("packages")
+    if not isinstance(pk, dict) or not all(
+        isinstance(k, str) and isinstance(v, str) for k, v in pk.items()
+    ):
+        raise StateError(f"{path} has a bad package list")
+    return snap
+
+
+def cmd_snapshot(js, env=None, now=None):
+    paths = resolve_paths(env)
+    home = paths["home"]
+    now = now or _now()
+    pkgs, perr = read_installed()
+    if pkgs is None:
+        return _err(js, f"cannot read installed packages ({perr}); nothing written")
+    kernel = read_running_kernel()
+    stamp = now.strftime("%Y%m%dT%H%M%SZ")
+    snap_dir = paths["snapshots"]
+    name = f"{stamp}.json"
+    n = 1
+    while os.path.exists(os.path.join(snap_dir, name)):
+        name = f"{stamp}-{n}.json"
+        n += 1
+    snap = {
+        "schema": SNAPSHOT_SCHEMA,
+        "taken_at": _iso(now),
+        "kernel_running": kernel,
+        "package_count": len(pkgs),
+        "audio_stack": audio_stack(pkgs),
+        "packages": dict(sorted(pkgs.items())),
+    }
+    path = os.path.join(snap_dir, name)
+    try:
+        _atomic_write_json(path, snap)
+    except OSError as exc:
+        return _err(js, tilde(f"cannot write {path}: {exc}", home))
+    pruned = []
+    files = sorted(_snapshot_files(snap_dir), key=_snapshot_sort_key)
+    for old in files[:-SNAPSHOT_KEEP] if len(files) > SNAPSHOT_KEEP else []:
+        try:
+            os.unlink(os.path.join(snap_dir, old))
+            pruned.append(old)
+        except OSError:
+            pass
+    payload = {
+        "schema": SCHEMA,
+        "ok": True,
+        "command": "snapshot-versions",
+        "snapshot_file": tilde(path, home),
+        "taken_at": snap["taken_at"],
+        "kernel_running": kernel,
+        "package_count": len(pkgs),
+        "audio_stack": snap["audio_stack"],
+        "pruned": pruned,
+    }
+    if js:
+        emit_json(payload)
+        return 0
+    held = held_names(snap["audio_stack"])
+    print(f"snapshot: {tilde(path, home)}")
+    print(f"  {len(pkgs)} packages, {len(held)} audio-stack, running kernel {kernel or 'unknown'}")
+    if pruned:
+        print(f"  pruned {len(pruned)} old snapshot(s) (keeping {SNAPSHOT_KEEP})")
+    return 0
+
+
+def diff_packages(old, new):
+    names = sorted(set(old) | set(new))
+    changes = []
+    for n in names:
+        a, b = old.get(n), new.get(n)
+        if a != b:
+            changes.append({"name": n, "family": family_of(n), "from": a, "to": b,
+                            "change": _change_kind(a, b)})
+    return changes
+
+
+def cmd_bundle_diff(previous, js, env=None):
+    paths = resolve_paths(env)
+    home = paths["home"]
+    files = sorted(_snapshot_files(paths["snapshots"]), key=_snapshot_sort_key)
+    need = 2 if previous else 1
+    if len(files) < need:
+        return _err(js, f"need {need} snapshot(s), found {len(files)}; run '{PROG} snapshot-versions' first")
+    try:
+        newest = load_snapshot(os.path.join(paths["snapshots"], files[-1]))
+        if previous:
+            base = load_snapshot(os.path.join(paths["snapshots"], files[-2]))
+            base_label, base_name = base["taken_at"], files[-2]
+            target, target_label = newest["packages"], newest["taken_at"]
+            target_kernel = newest.get("kernel_running")
+        else:
+            base = newest
+            base_label, base_name = newest["taken_at"], files[-1]
+            pkgs, perr = read_installed()
+            if pkgs is None:
+                return _err(js, f"cannot read installed packages ({perr})")
+            target, target_label = pkgs, "installed"
+            target_kernel = read_running_kernel()
+    except StateError as exc:
+        return _err(js, tilde(str(exc), home))
+    changes = diff_packages(base["packages"], target)
+    audio = [c for c in changes if c["family"]]
+    other = [c for c in changes if not c["family"]]
+    kernel_changed = base.get("kernel_running") != target_kernel
+    payload = {
+        "schema": SCHEMA,
+        "ok": True,
+        "command": "bundle-diff",
+        "from": {"snapshot": base_name, "taken_at": base_label,
+                 "kernel_running": base.get("kernel_running")},
+        "to": {"source": "snapshot" if previous else "installed",
+               "taken_at": target_label if previous else None,
+               "snapshot": files[-1] if previous else None,
+               "kernel_running": target_kernel},
+        "audio_stack_drift": bool(audio) or kernel_changed,
+        "running_kernel_changed": kernel_changed,
+        "audio_stack_changes": audio,
+        "other_change_count": len(other),
+        "other_changes": other,
+    }
+    if js:
+        emit_json(payload)
+        return 0
+    to_label = f"snapshot {files[-1]}" if previous else "installed"
+    print(f"bundle-diff: snapshot {base_name} -> {to_label}")
+    if kernel_changed:
+        print(f"  running kernel: {base.get('kernel_running') or '-'} -> {target_kernel or '-'}")
+    if audio:
+        print(f"  AUDIO-STACK DRIFT ({len(audio)}):")
+        for c in audio:
+            print(f"    [{c['family']}] {c['name']}: {c['from'] or '-'} -> {c['to'] or '-'} ({c['change']})")
+    elif not kernel_changed:
+        print("  audio stack unchanged")
+    print(f"  other packages changed: {len(other)}")
+    for c in other[:20]:
+        print(f"    {c['name']}: {c['from'] or '-'} -> {c['to'] or '-'}")
+    if len(other) > 20:
+        print(f"    ... {len(other) - 20} more (use --json for all)")
+    return 0
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    try:
+        cmd, opts, js, hp = parse_args(argv)
+    except UsageError as exc:
+        print(f"{PROG}: {exc}", file=sys.stderr)
+        print(f"try '{PROG} --help'", file=sys.stderr)
+        return 2
+    if hp:
+        sys.stdout.write(USAGE)
+        return 0
+    if cmd == "status":
+        return cmd_status(js)
+    if cmd == "freeze":
+        return cmd_freeze(opts.get("--days", DEFAULT_DAYS), bool(opts.get("--dry-run")), js)
+    if cmd == "unfreeze":
+        return cmd_unfreeze(bool(opts.get("--dry-run")), js)
+    if cmd == "snapshot-versions":
+        return cmd_snapshot(js)
+    if cmd == "bundle-diff":
+        return cmd_bundle_diff(bool(opts.get("--previous")), js)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
