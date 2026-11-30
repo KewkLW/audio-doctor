@@ -1,0 +1,767 @@
+#!/usr/bin/env python3
+"""omarchy-studio-runtime: read-only Wine + yabridge runtime and prefix health audit.
+
+Checks:
+  versions     installed Wine and yabridgectl versions (each binary run once with
+               '--version' only, or taken from a stub env value), and the known
+               broken pair: yabridge 5.1.1 or older with Wine 9.22 or newer
+               (plugin GUI click offset) is a BREAK.
+  yabridge     yabridgectl's config.toml (parsed, never written): stale plugin dirs, which
+               prefixes bridged plugins live in, Wine changed since the last sync.
+  prefixes     Wine prefix layout: one monolithic ~/.wine or per vendor prefixes,
+               prefix health (complete, owned by you, 64 bit), plugin counts per
+               format. Prefixes are labeled default / prefix-N: no paths and no
+               plugin or vendor names in the default text or JSON output.
+  wineservers  a read-only /proc scan for stuck (zombie) or orphaned wineserver
+               processes (alive with no Wine program of yours left).
+
+Hard safety guarantees:
+- NEVER launches Wine: the only executions are 'wine --version' (handled by the
+  Wine loader before any prefix or wineserver is touched) and
+  'yabridgectl --version', each skipped when a stub env value is set.
+- NEVER creates, modifies or deletes a prefix, a package or a config file; writes
+  no files at all. Never signals or kills a process.
+- Plays NO audio and touches no audio device or PipeWire graph.
+"""
+import json
+import os
+import re
+import shutil
+import subprocess as sp
+import sys
+import tomllib
+
+PROG = "omarchy-studio-runtime"
+SCHEMA = "omarchy-studio.runtime.v1"
+
+ENV_WINE_VERSION = "OMARCHY_STUDIO_RUNTIME_WINE_VERSION"
+ENV_YABRIDGE_VERSION = "OMARCHY_STUDIO_RUNTIME_YABRIDGE_VERSION"
+ENV_WINE = "OMARCHY_STUDIO_RUNTIME_WINE"
+ENV_YABRIDGECTL = "OMARCHY_STUDIO_RUNTIME_YABRIDGECTL"
+ENV_PROC = "OMARCHY_STUDIO_RUNTIME_PROC"
+ENV_PREFIX_DIRS = "OMARCHY_STUDIO_RUNTIME_PREFIX_DIRS"
+
+USAGE = f"""usage: {PROG} [options]
+
+Read-only audit of the Wine + yabridge runtime: versions (and the known broken
+yabridge <= 5.1.1 + Wine >= 9.22 click offset pair), yabridge config, Wine prefix
+layout and health, and stuck or orphaned wineserver processes. Never launches
+Wine (only 'wine --version'), never changes a prefix, package or file, plays no
+audio.
+
+options:
+  -h, --help            print this usage and exit (no audit)
+  --json                strict RFC 8259 JSON output
+  --wine PATH           wine binary to ask for '--version' ('none' = treat as absent)
+  --yabridgectl PATH    yabridgectl binary to ask for '--version' ('none' = absent)
+  --prefix-dir DIR      also treat DIR as a Wine prefix candidate (repeatable)
+  --show-paths          list prefix paths (with ~ for your home) in the output;
+                        off by default because prefix names often name vendors
+  --orphan-age SECONDS  a wineserver with no Wine program left counts as orphaned
+                        after this many seconds alive (default 120)
+
+environment (for stubs and tests):
+  {ENV_WINE_VERSION}      use this as 'wine --version' output, run nothing
+  {ENV_YABRIDGE_VERSION}  use this as 'yabridgectl --version' output, run nothing
+  {ENV_WINE} / {ENV_YABRIDGECTL}   binary overrides ('none' = absent)
+  {ENV_PROC}              /proc root to scan (default /proc)
+  {ENV_PREFIX_DIRS}       extra prefix candidates, colon separated
+  WINEPREFIX                          also audited when set
+
+exit codes: 0 audit done, no BREAK finding (and always with --json, which carries
+the verdict); 1 a BREAK finding in text mode; 2 usage error (unknown flag, bad
+or missing value).
+"""
+
+# Known broken pair: yabridge up to and including 5.1.1 with Wine 9.22 or newer.
+BROKEN_YABRIDGE_MAX = (5, 1, 1)
+BROKEN_WINE_MIN = (9, 22)
+BROKEN_PAIR_NOTE = (
+    "yabridge 5.1.1 and older place plugin GUI clicks at the wrong position under "
+    "Wine 9.22 and newer (click offset), so plugin editors are hard or impossible to use. "
+    "Fix: run Wine 9.21 or older for plugins (for example wine-staging 9.21, held in a "
+    "studio freeze), then 'yabridgectl sync'. 5.1.1 is the newest yabridge release; a "
+    "patched or git build with a Wine 9.22 fix may still report 5.1.1, which this audit "
+    "cannot tell apart: if plugin clicks land where you click, the pair is patched."
+)
+
+WINE_LOADER_NAMES = {"wine", "wine64", "wine-preloader", "wine64-preloader"}
+# Processes wineserver keeps alive on its own; they are not "your Wine program".
+WINE_SYSTEM_EXES = {
+    "services.exe", "winedevice.exe", "plugplay.exe", "explorer.exe", "rpcss.exe",
+    "svchost.exe", "conhost.exe", "wineboot.exe", "tabtip.exe", "rundll32.exe",
+    "mscorsvw.exe", "wmiprvse.exe",
+}
+
+WALK_MAX_DEPTH = 6
+WALK_MAX_ENTRIES = 20000
+
+SEVERITY_ORDER = {"OK": 0, "INFO": 1, "WARN": 2, "BREAK": 3}
+
+
+class UsageError(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- args
+
+
+def parse_args(argv):
+    opts = {
+        "json": False, "help": False, "wine": None, "yabridgectl": None,
+        "prefix_dirs": [], "show_paths": False, "orphan_age": 120,
+    }
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+
+        def value():
+            if i + 1 >= len(argv) or argv[i + 1] == "":
+                raise UsageError(f"{a} needs a value")
+            return argv[i + 1]
+
+        if a in ("-h", "--help"):
+            opts["help"] = True
+        elif a == "--json":
+            opts["json"] = True
+        elif a == "--show-paths":
+            opts["show_paths"] = True
+        elif a == "--wine":
+            opts["wine"] = value()
+            i += 1
+        elif a == "--yabridgectl":
+            opts["yabridgectl"] = value()
+            i += 1
+        elif a == "--prefix-dir":
+            opts["prefix_dirs"].append(value())
+            i += 1
+        elif a == "--orphan-age":
+            v = value()
+            if not re.fullmatch(r"[0-9]{1,7}", v):
+                raise UsageError("--orphan-age needs a whole number of seconds")
+            opts["orphan_age"] = int(v)
+            i += 1
+        else:
+            raise UsageError(f"unknown argument: {a}")
+        i += 1
+    return opts
+
+
+# ---------------------------------------------------------------- helpers
+
+
+def home_dir(env):
+    h = env.get("HOME") or os.path.expanduser("~")
+    return h.rstrip("/") or "/"
+
+
+def scrub(path, home):
+    if home and home != "/" and (path == home or path.startswith(home + "/")):
+        return "~" + path[len(home):]
+    return path
+
+
+def parse_version(text):
+    """First dotted number in text -> tuple of ints, or None."""
+    m = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?", text or "")
+    if not m:
+        return None
+    return tuple(int(g) for g in m.groups() if g is not None)
+
+
+def vstr(t):
+    return ".".join(str(x) for x in t) if t else None
+
+
+def _pad(t, n=3):
+    return tuple(t) + (0,) * (n - len(t))
+
+
+def run_version(cmd, env):
+    """Run 'cmd --version' read-only; returns (status, first line or None, error)."""
+    run_env = {"PATH": env.get("PATH", "/usr/bin:/bin"), "HOME": env.get("HOME", "/"),
+               "LANG": "C", "LC_ALL": "C", "WINEDEBUG": "-all"}
+    try:
+        r = sp.run([cmd, "--version"], stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.PIPE,
+                   text=True, timeout=10, env=run_env)
+    except FileNotFoundError:
+        return "absent", None, None
+    except (OSError, sp.SubprocessError) as e:
+        return "error", None, type(e).__name__
+    out = (r.stdout or "").strip() or (r.stderr or "").strip()
+    line = out.splitlines()[0][:200] if out else ""
+    if r.returncode != 0:
+        return "error", line or None, f"exit {r.returncode}"
+    return "ok", line, None
+
+
+def detect_tool(name, override, env_bin_key, env_ver_key, env):
+    """Return dict: status (ok/absent/error/unparsed), source, raw, version."""
+    stub = env.get(env_ver_key)
+    if stub is not None:
+        if stub.strip().lower() in ("", "none", "absent"):
+            return {"status": "absent", "source": "env", "raw": None, "version": None}
+        ver = parse_version(stub)
+        return {"status": "ok" if ver else "unparsed", "source": "env",
+                "raw": stub.strip()[:200], "version": vstr(ver)}
+    cmd = override if override is not None else env.get(env_bin_key)
+    if cmd is not None and cmd.strip().lower() == "none":
+        return {"status": "absent", "source": "disabled", "raw": None, "version": None}
+    if cmd is None:
+        cmd = shutil.which(name, path=env.get("PATH"))
+        if cmd is None:
+            return {"status": "absent", "source": "PATH", "raw": None, "version": None}
+    status, line, err = run_version(cmd, env)
+    res = {"status": status, "source": "--version", "raw": line, "version": None}
+    if err:
+        res["error"] = err
+    if status == "ok":
+        ver = parse_version(line)
+        res["version"] = vstr(ver)
+        if not ver:
+            res["status"] = "unparsed"
+    return res
+
+
+def finding(sev, check, msg, note=None):
+    f = {"severity": sev, "check": check, "message": msg}
+    if note:
+        f["note"] = note
+    return f
+
+
+# ---------------------------------------------------------------- versions
+
+
+def check_versions(wine, yab):
+    out = []
+    wv = parse_version(wine["version"]) if wine["version"] else None
+    yv = parse_version(yab["version"]) if yab["version"] else None
+    if wine["status"] == "absent":
+        out.append(finding("INFO", "wine", "Wine is not installed (Windows plugins cannot run)"))
+    elif not wv:
+        out.append(finding("WARN", "wine", "Wine is present but its version could not be read",
+                           "check that 'wine --version' works in a terminal"))
+    if yab["status"] == "absent":
+        out.append(finding("INFO", "yabridge", "yabridgectl is not installed (no Windows plugin bridge)"))
+    elif not yv:
+        out.append(finding("WARN", "yabridge", "yabridgectl is present but its version could not be read"))
+    if wv and yv:
+        if _pad(yv) <= BROKEN_YABRIDGE_MAX and _pad(wv, 2)[:2] >= BROKEN_WINE_MIN:
+            out.append(finding(
+                "BREAK", "click-offset-pair",
+                f"yabridge {vstr(yv)} with Wine {vstr(wv)}: known broken pair "
+                f"(yabridge <= {vstr(BROKEN_YABRIDGE_MAX)} with Wine >= {vstr(BROKEN_WINE_MIN)})",
+                BROKEN_PAIR_NOTE))
+        else:
+            out.append(finding("OK", "click-offset-pair",
+                               f"yabridge {vstr(yv)} with Wine {vstr(wv)}: not the known broken pair"))
+    return out
+
+
+# ---------------------------------------------------------------- yabridge config
+
+
+def read_yabridge_config(env):
+    """Read yabridgectl's config.toml (parse only). Returns dict or None when absent."""
+    base = env.get("XDG_CONFIG_HOME") or ""
+    if not base or not os.path.isabs(base):
+        base = os.path.join(home_dir(env), ".config")
+    path = os.path.join(base, "yabridgectl", "config.toml")
+    try:
+        with open(path, "rb") as fh:
+            data = tomllib.load(fh)
+    except FileNotFoundError:
+        return None
+    except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError) as e:
+        return {"readable": False, "error": type(e).__name__, "plugin_dirs": [], "last_wine": None}
+    dirs = data.get("plugin_dirs")
+    dirs = [d for d in dirs if isinstance(d, str)] if isinstance(dirs, list) else []
+    lk = data.get("last_known_config")
+    last = lk.get("wine_version") if isinstance(lk, dict) else None
+    return {"readable": True, "plugin_dirs": dirs, "last_wine": last if isinstance(last, str) else None}
+
+
+def prefix_root_of(path):
+    """'/x/pfx/drive_c/...' -> '/x/pfx' (Wine prefix root), else None."""
+    norm = path.replace("\\", "/")
+    idx = norm.find("/drive_c")
+    if idx <= 0:
+        return None
+    rest = norm[idx + len("/drive_c"):]
+    if rest and not rest.startswith("/"):
+        return None
+    return norm[:idx]
+
+
+# ---------------------------------------------------------------- prefixes
+
+
+def is_prefix(path):
+    try:
+        return (os.path.isfile(os.path.join(path, "system.reg"))
+                or os.path.isdir(os.path.join(path, "drive_c")))
+    except OSError:
+        return False
+
+
+def discover_prefixes(env, extra_dirs, yab_dirs):
+    """Return ordered dict realpath -> {path, kind}. Read-only listing only."""
+    home = home_dir(env)
+    found = {}
+
+    def add(path, kind):
+        if not path:
+            return
+        if path == "~" or path.startswith("~/"):
+            path = home + path[1:]
+        p = os.path.abspath(path)
+        rp = os.path.realpath(p)
+        if rp in found:
+            return
+        # explicit candidates are listed even when broken; yabridge targets even when gone
+        if kind == "yabridge" or (os.path.isdir(p) and (kind in ("extra", "WINEPREFIX") or is_prefix(p))):
+            found[rp] = {"path": p, "kind": kind}
+
+    add(os.path.join(home, ".wine"), "default")
+    try:
+        names = sorted(os.listdir(home))
+    except OSError:
+        names = []
+    for n in names:
+        if n.startswith(".wine") and n != ".wine":
+            full = os.path.join(home, n)
+            if os.path.isdir(full) and is_prefix(full):
+                add(full, "dot-wine-named")
+    data = env.get("XDG_DATA_HOME") or os.path.join(home, ".local", "share")
+    for root, kind in ((os.path.join(data, "wineprefixes"), "wineprefixes"),
+                       (os.path.join(data, "bottles", "bottles"), "bottles")):
+        try:
+            subs = sorted(os.listdir(root))
+        except OSError:
+            continue
+        for n in subs:
+            full = os.path.join(root, n)
+            if os.path.isdir(full) and is_prefix(full):
+                add(full, kind)
+    wp = env.get("WINEPREFIX")
+    if wp:
+        add(wp, "WINEPREFIX")
+    for d in extra_dirs:
+        add(d, "extra")
+    for d in yab_dirs:
+        r = prefix_root_of(home + d[1:] if d.startswith("~/") else d)
+        if r:
+            add(r, "yabridge")
+    return found
+
+
+def count_plugins(drive_c):
+    """Count plugins under drive_c's standard plugin dirs. Counts only, no names.
+
+    VST3 roots count .vst3 bundles/files, CLAP roots .clap, VST2 roots .dll.
+    """
+    counts = {"vst3": 0, "vst2": 0, "clap": 0}
+    roots = []
+    for pf in ("Program Files", "Program Files (x86)"):
+        base = os.path.join(drive_c, pf)
+        roots += [(os.path.join(base, "Common Files", "VST3"), "vst3", ".vst3"),
+                  (os.path.join(base, "Common Files", "CLAP"), "clap", ".clap"),
+                  (os.path.join(base, "VSTPlugins"), "vst2", ".dll"),
+                  (os.path.join(base, "Steinberg", "VstPlugins"), "vst2", ".dll"),
+                  (os.path.join(base, "Steinberg", "VSTPlugins"), "vst2", ".dll")]
+    seen, entries, truncated = set(), 0, False
+    for root, fmt, want in roots:
+        if not os.path.isdir(root):
+            continue
+        rr = os.path.realpath(root)
+        if rr in seen:  # case-insensitive duplicates on some filesystems
+            continue
+        seen.add(rr)
+        base_depth = root.rstrip("/").count("/")
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            entries += len(dirnames) + len(filenames)
+            if entries > WALK_MAX_ENTRIES:
+                truncated = True
+                break
+            keep = []
+            for d in dirnames:
+                if os.path.splitext(d)[1].lower() == want:
+                    counts[fmt] += 1  # bundle dir: count it, do not descend
+                else:
+                    keep.append(d)
+            dirnames[:] = keep if dirpath.count("/") - base_depth < WALK_MAX_DEPTH else []
+            counts[fmt] += sum(1 for f in filenames if os.path.splitext(f)[1].lower() == want)
+        if truncated:
+            break
+    return counts, truncated
+
+
+def audit_prefix(rp, info, uid):
+    p = info["path"]
+    res = {"kind": info["kind"], "exists": os.path.isdir(p)}
+    if not res["exists"]:
+        res.update({"complete": False, "owned_by_you": None, "arch": None,
+                    "plugins": {"vst3": 0, "vst2": 0, "clap": 0}, "scan_truncated": False})
+        return res
+    has_reg = os.path.isfile(os.path.join(p, "system.reg"))
+    has_c = os.path.isdir(os.path.join(p, "drive_c"))
+    res["complete"] = has_reg and has_c
+    try:
+        res["owned_by_you"] = os.stat(p).st_uid == uid
+    except OSError:
+        res["owned_by_you"] = None
+    arch = None
+    if has_reg:
+        try:
+            with open(os.path.join(p, "system.reg"), encoding="utf-8", errors="replace") as fh:
+                for _ in range(40):
+                    line = fh.readline()
+                    if not line:
+                        break
+                    m = re.match(r"#arch=(win32|win64)", line.strip())
+                    if m:
+                        arch = m.group(1)
+                        break
+        except OSError:
+            pass
+    res["arch"] = arch
+    try:
+        st = os.stat(p)
+        res["_devino"] = (st.st_dev, st.st_ino)
+    except OSError:
+        pass
+    counts, trunc = count_plugins(os.path.join(p, "drive_c")) if has_c else ({"vst3": 0, "vst2": 0, "clap": 0}, False)
+    res["plugins"] = counts
+    res["scan_truncated"] = trunc
+    return res
+
+
+def audit_prefixes(env, opts, yab_cfg, uid):
+    home = home_dir(env)
+    yab_dirs = yab_cfg["plugin_dirs"] if yab_cfg else []
+    extra = list(opts["prefix_dirs"])
+    extra += [d for d in (env.get(ENV_PREFIX_DIRS) or "").split(":") if d]
+    found = discover_prefixes(env, extra, yab_dirs)
+    # default first, then the rest in sorted path order -> stable labels
+    order = sorted(found, key=lambda k: (found[k]["kind"] != "default", k))
+    prefixes, label_of = [], {}
+    n = 0
+    for rp in order:
+        info = found[rp]
+        if info["kind"] == "default":
+            label = "default"
+        else:
+            n += 1
+            label = f"prefix-{n}"
+        label_of[rp] = label
+        a = audit_prefix(rp, info, uid)
+        a["label"] = label
+        if opts["show_paths"]:
+            a["path"] = scrub(info["path"], home)
+        prefixes.append(a)
+
+    # yabridge plugin dirs -> prefix labels
+    yab = {"config": "absent" if yab_cfg is None else ("ok" if yab_cfg.get("readable") else "unreadable"),
+           "plugin_dirs": len(yab_dirs), "plugin_dirs_missing": 0,
+           "plugin_dirs_outside_prefix": 0, "plugin_dirs_by_prefix": {},
+           "last_sync_wine": yab_cfg.get("last_wine") if yab_cfg else None}
+    for d in yab_dirs:
+        full = home + d[1:] if d.startswith("~/") else d
+        if not os.path.isdir(full):
+            yab["plugin_dirs_missing"] += 1
+        r = prefix_root_of(full)
+        lab = None
+        if r:
+            try:
+                lab = label_of.get(os.path.realpath(r))
+            except OSError:
+                lab = None
+        if lab is None:
+            yab["plugin_dirs_outside_prefix"] += 1
+        else:
+            yab["plugin_dirs_by_prefix"][lab] = yab["plugin_dirs_by_prefix"].get(lab, 0) + 1
+
+    existing = [p for p in prefixes if p["exists"]]
+    hosting = sorted(yab["plugin_dirs_by_prefix"])
+    if not hosting:  # no yabridge config: fall back to prefixes that hold plugins
+        hosting = sorted(p["label"] for p in existing if sum(p["plugins"].values()) > 0)
+    has_default = any(p["label"] == "default" for p in existing)
+    if not existing:
+        layout = "none"
+    elif len(existing) == 1:
+        layout = "monolithic" if has_default else "single-prefix"
+    else:
+        layout = "multi-prefix"
+    if not hosting:
+        plugin_hosting = "none"
+    elif len(hosting) == 1:
+        plugin_hosting = "monolithic" if hosting == ["default"] else "single-prefix"
+    else:
+        plugin_hosting = "per-vendor"
+    return prefixes, yab, layout, plugin_hosting, hosting
+
+
+def check_prefixes(prefixes, yab, layout, plugin_hosting, hosting, wine):
+    out = []
+    if layout == "none":
+        if wine["status"] != "absent":
+            out.append(finding("INFO", "prefix-layout", "no Wine prefix found",
+                               "a prefix is created the first time a Windows installer runs"))
+        return out
+    total = {"vst3": 0, "vst2": 0, "clap": 0}
+    for p in prefixes:
+        for k in total:
+            total[k] += p["plugins"][k]
+    counts = f"{total['vst3']} VST3, {total['vst2']} VST2 dll, {total['clap']} CLAP"
+    n = sum(1 for p in prefixes if p["exists"])
+    msg = f"{n} prefix(es), layout {layout}, bridged plugins hosted {plugin_hosting} ({counts})"
+    if plugin_hosting == "monolithic":
+        out.append(finding("INFO", "prefix-layout", msg,
+                           "every bridged plugin lives in ~/.wine: one bad installer or Wine "
+                           "update can break all of them at once; consider a separate prefix per "
+                           "vendor (copy protection and license managers first)"))
+    else:
+        out.append(finding("OK", "prefix-layout", msg))
+    for p in prefixes:
+        lab = p["label"]
+        if not p["exists"]:
+            out.append(finding("WARN", "prefix-health", f"{lab}: prefix referenced by yabridge does not exist",
+                               "remove the stale dir with 'yabridgectl rm' or restore the prefix"))
+            continue
+        if not p["complete"]:
+            out.append(finding("WARN", "prefix-health", f"{lab}: incomplete prefix (no system.reg or no drive_c)",
+                               "an interrupted wineboot or a partial copy; recreate the prefix"))
+        if p["owned_by_you"] is False:
+            out.append(finding("WARN", "prefix-health", f"{lab}: not owned by you; Wine refuses to use it",
+                               "fix the owner of the prefix dir (often created by a sudo run)"))
+        if p["arch"] == "win32":
+            out.append(finding("INFO", "prefix-health", f"{lab}: 32 bit prefix; 64 bit plugins cannot run in it"))
+        if p["scan_truncated"]:
+            out.append(finding("INFO", "prefix-health", f"{lab}: plugin count stopped at {WALK_MAX_ENTRIES} entries"))
+    if yab["plugin_dirs_missing"]:
+        out.append(finding("WARN", "yabridge-dirs",
+                           f"{yab['plugin_dirs_missing']} of {yab['plugin_dirs']} yabridge plugin dirs do not exist",
+                           "'yabridgectl status' lists them; remove stale ones with 'yabridgectl rm'"))
+    last = parse_version(yab["last_sync_wine"]) if yab["last_sync_wine"] else None
+    cur = parse_version(wine["version"]) if wine["version"] else None
+    if last and cur and last != cur:
+        out.append(finding("WARN", "yabridge-sync",
+                           f"Wine changed since the last 'yabridgectl sync' ({vstr(last)} -> {vstr(cur)})",
+                           "run 'yabridgectl sync' so the plugin hosts match the installed Wine"))
+    return out
+
+
+# ---------------------------------------------------------------- wineservers
+
+
+def _read(path, limit=65536):
+    try:
+        with open(path, "rb") as fh:
+            return fh.read(limit)
+    except OSError:
+        return None
+
+
+def scan_wineservers(proc_root, uid, orphan_age):
+    """Read-only /proc scan. Returns summary dict; never prints a cmdline or path."""
+    res = {"proc_readable": False, "wineservers": [], "other_users_wineservers": 0,
+           "your_wine_programs": 0, "your_wine_system_processes": 0, "yabridge_hosts": 0}
+    try:
+        pids = [d for d in os.listdir(proc_root) if d.isdigit()]
+    except OSError:
+        return res
+    res["proc_readable"] = True
+    up = _read(os.path.join(proc_root, "uptime"))
+    try:
+        uptime = float(up.split()[0]) if up else None
+    except (ValueError, IndexError):
+        uptime = None
+    try:
+        hz = os.sysconf("SC_CLK_TCK")
+    except (ValueError, OSError, AttributeError):
+        hz = 100
+    servers = []
+    for pid in sorted(pids, key=int):
+        base = os.path.join(proc_root, pid)
+        st = _read(os.path.join(base, "stat"))
+        if not st:
+            continue
+        st = st.decode("utf-8", "replace")
+        lp, rp = st.find("("), st.rfind(")")
+        if lp < 0 or rp < 0:
+            continue
+        comm = st[lp + 1:rp]
+        fields = st[rp + 2:].split()
+        if len(fields) < 20:
+            continue
+        state, ppid, start = fields[0], fields[1], fields[19]
+        status = _read(os.path.join(base, "status")) or b""
+        puid = None
+        for line in status.decode("utf-8", "replace").splitlines():
+            if line.startswith("Uid:"):
+                parts = line.split()
+                if len(parts) > 1 and parts[1].isdigit():
+                    puid = int(parts[1])
+                break
+        cmd = _read(os.path.join(base, "cmdline"), 4096) or b""
+        argv0 = cmd.split(b"\0", 1)[0].decode("utf-8", "replace")
+        exe = re.split(r"[\\/]", argv0)[-1].lower() if argv0 else ""
+        name = comm.lower()
+        if name == "wineserver" or exe in ("wineserver", "wineserver64"):
+            age = None
+            if uptime is not None and start.isdigit():
+                age = max(0, int(uptime - int(start) / hz))
+            prefix_key = None
+            try:
+                cwd = os.readlink(os.path.join(base, "cwd"))
+                m = re.search(r"/server-([0-9a-f]+)-([0-9a-f]+)$", cwd)
+                if m:
+                    prefix_key = (int(m.group(1), 16), int(m.group(2), 16))
+            except OSError:
+                pass
+            if puid is not None and puid != uid:
+                res["other_users_wineservers"] += 1
+                continue
+            servers.append({"pid": int(pid), "state": state, "age_seconds": age, "_key": prefix_key})
+            continue
+        if puid != uid:
+            continue
+        if exe.startswith("yabridge-host") or name.startswith("yabridge-host"):
+            res["yabridge_hosts"] += 1
+            res["your_wine_programs"] += 1
+        elif exe in WINE_SYSTEM_EXES or name in WINE_SYSTEM_EXES:
+            res["your_wine_system_processes"] += 1
+        elif exe.endswith(".exe") or name.endswith(".exe") or exe in WINE_LOADER_NAMES \
+                or name in WINE_LOADER_NAMES:
+            res["your_wine_programs"] += 1
+    for s in servers:
+        if s["state"] == "Z":
+            s["verdict"] = "stuck"
+        elif res["your_wine_programs"] == 0 and s["age_seconds"] is not None and s["age_seconds"] >= orphan_age:
+            s["verdict"] = "orphaned"
+        else:
+            s["verdict"] = "ok"
+    res["wineservers"] = servers
+    return res
+
+
+def check_wineservers(ws, prefixes, orphan_age):
+    out = []
+    if not ws["proc_readable"]:
+        out.append(finding("INFO", "wineserver", "/proc not readable; wineserver scan skipped"))
+        return out
+    key_label = {p["_devino"]: p["label"] for p in prefixes if p.get("_devino")}
+    for s in ws["wineservers"]:
+        key = s.pop("_key", None)
+        s["prefix"] = key_label.get(key) if key else None
+    stuck = [s for s in ws["wineservers"] if s["verdict"] == "stuck"]
+    orphan = [s for s in ws["wineservers"] if s["verdict"] == "orphaned"]
+    if stuck:
+        out.append(finding("WARN", "wineserver",
+                           f"{len(stuck)} wineserver(s) stuck (zombie, exited but not reaped): pid "
+                           + ", ".join(str(s["pid"]) for s in stuck),
+                           "a zombie clears when its parent process exits or reaps it; "
+                           "close the program that started Wine"))
+    if orphan:
+        out.append(finding("WARN", "wineserver",
+                           f"{len(orphan)} wineserver(s) alive with no Wine program left "
+                           f"(>= {orphan_age} s): pid " + ", ".join(str(s["pid"]) for s in orphan),
+                           "an orphaned wineserver can hold an old Wine version or lock a prefix; "
+                           "end it with 'wineserver -k' for that WINEPREFIX (this audit never does)"))
+    if not stuck and not orphan:
+        n = len(ws["wineservers"])
+        out.append(finding("OK", "wineserver",
+                           f"{n} wineserver(s) running, none stuck or orphaned "
+                           f"({ws['your_wine_programs']} Wine program(s), {ws['yabridge_hosts']} yabridge host(s))"))
+    return out
+
+
+# ---------------------------------------------------------------- main
+
+
+def build_report(opts, env):
+    uid = os.getuid()
+    wine = detect_tool("wine", opts["wine"], ENV_WINE, ENV_WINE_VERSION, env)
+    yab = detect_tool("yabridgectl", opts["yabridgectl"], ENV_YABRIDGECTL, ENV_YABRIDGE_VERSION, env)
+    yab_cfg = read_yabridge_config(env)
+    prefixes, ycfg, layout, hosting_kind, hosting = audit_prefixes(env, opts, yab_cfg, uid)
+    ws = scan_wineservers(env.get(ENV_PROC) or "/proc", uid, opts["orphan_age"])
+    findings = check_versions(wine, yab)
+    findings += check_prefixes(prefixes, ycfg, layout, hosting_kind, hosting, wine)
+    findings += check_wineservers(ws, prefixes, opts["orphan_age"])
+    for p in prefixes:
+        p.pop("_devino", None)
+    worst = max((SEVERITY_ORDER[f["severity"]] for f in findings), default=0)
+    verdict = [k for k, v in SEVERITY_ORDER.items() if v == worst][0]
+    for tool in (wine, yab):
+        if tool.get("raw"):
+            tool["raw"] = scrub(tool["raw"], home_dir(env))
+    return {
+        "schema": SCHEMA,
+        "command": PROG,
+        "tool": f"audit/{PROG}",
+        "read_only": True,
+        "verdict": verdict,
+        "versions": {"wine": wine, "yabridgectl": yab,
+                     "broken_pair": {"yabridge_max": vstr(BROKEN_YABRIDGE_MAX),
+                                     "wine_min": vstr(BROKEN_WINE_MIN)}},
+        "yabridge_config": ycfg,
+        "prefixes": {"layout": layout, "plugin_hosting": hosting_kind,
+                     "hosting_prefixes": hosting, "count": sum(1 for p in prefixes if p["exists"]),
+                     "items": prefixes},
+        "wineservers": ws,
+        "findings": findings,
+        "summary": {k: sum(1 for f in findings if f["severity"] == k) for k in SEVERITY_ORDER},
+    }
+
+
+def render_text(rep):
+    v = rep["versions"]
+    lines = [f"{PROG}: Wine + yabridge runtime audit (read-only)"]
+    for key, label in (("wine", "wine"), ("yabridgectl", "yabridgectl")):
+        t = v[key]
+        if t["status"] == "absent":
+            lines.append(f"  {label:12s} not installed")
+        else:
+            lines.append(f"  {label:12s} {t['version'] or '?'} ({t['status']}, from {t['source']})")
+    pr = rep["prefixes"]
+    lines.append(f"  prefixes     {pr['count']} found, layout {pr['layout']}, plugins hosted {pr['plugin_hosting']}")
+    for p in pr["items"]:
+        pl = p["plugins"]
+        extra = f"  {p['path']}" if "path" in p else ""
+        lines.append(f"    {p['label']:10s} {p['kind']:15s} arch {p['arch'] or '?':5s} "
+                     f"vst3 {pl['vst3']} vst2 {pl['vst2']} clap {pl['clap']}{extra}")
+    ws = rep["wineservers"]
+    lines.append(f"  wineservers  {len(ws['wineservers'])} yours, {ws['other_users_wineservers']} other users")
+    lines.append("")
+    for f in rep["findings"]:
+        lines.append(f"{f['severity']:5s} {f['check']}: {f['message']}")
+        if f.get("note") and f["severity"] in ("WARN", "BREAK", "INFO"):
+            lines.append(f"      -> {f['note']}")
+    s = rep["summary"]
+    lines.append("")
+    lines.append(f"verdict {rep['verdict']}: {s['BREAK']} BREAK, {s['WARN']} WARN, {s['INFO']} INFO, {s['OK']} OK")
+    return "\n".join(lines)
+
+
+def main(argv):
+    try:
+        opts = parse_args(argv)
+    except UsageError as e:
+        print(f"{PROG}: {e}", file=sys.stderr)
+        print(f"try '{PROG} --help'", file=sys.stderr)
+        return 2
+    if opts["help"]:
+        print(USAGE, end="")
+        return 0
+    rep = build_report(opts, dict(os.environ))
+    if opts["json"]:
+        print(json.dumps(rep, indent=2, allow_nan=False, sort_keys=False))
+        return 0
+    print(render_text(rep))
+    return 1 if rep["verdict"] == "BREAK" else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
