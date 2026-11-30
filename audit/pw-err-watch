@@ -1,0 +1,269 @@
+#!/usr/bin/env python3
+"""pw-err-watch: read-only PipeWire per-node ERR watcher using `pw-top -b -n 2`.
+
+Skips unmeasured rows (W/Q == '???' or '---') so initial pw-top frames never
+cause fake ERR=0 resets, and re-baselines cleanly whenever nodes vanish and
+reappear. RME ADI-2 nodes are gated on modules/rme-adi2/detect.
+"""
+import json
+import os
+import re
+import subprocess as sp
+import sys
+import time
+
+USAGE = """usage: pw-err-watch [options]
+  -h, --help          print this usage and exit (no pw-top run)
+  --once              poll once and exit (same as --count 1)
+  --count N           number of polls (default: 0 = watch until Ctrl-C)
+  --interval SECS     seconds between polls (default: 2.0)
+  --json              machine-readable JSON output
+"""
+
+UNMEASURED_WQ = frozenset({"???", "---"})
+
+
+def rme_present():
+    """RME module contract: RME rows only when modules/rme-adi2/detect says the ADI-2 is on USB."""
+    here = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+    data = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+    for d in (os.path.join(here, "modules", "rme-adi2", "detect"),
+              os.path.join(data, "audio-doctor", "modules", "rme-adi2", "detect")):
+        if os.access(d, os.X_OK):
+            try:
+                return sp.run([d], capture_output=True, timeout=5).returncode == 0
+            except (OSError, sp.TimeoutExpired):
+                return False
+    return False
+
+
+def rme_module_nodes():
+    here = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+    data = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+    for t in (os.path.join(here, "modules", "rme-adi2", "files", "50-rme-adi2-stereo.conf.in"),
+              os.path.join(data, "audio-doctor", "modules", "rme-adi2", "files", "50-rme-adi2-stereo.conf.in")):
+        try:
+            with open(t) as fh:
+                names = set(re.findall(r'^\s*node\.name\s*=\s*"([^"]+)"', fh.read(), re.M))
+        except OSError:
+            continue
+        if names:
+            return frozenset(names)
+    return frozenset({"rme_phones", "rme_phones.out", "rme_in", "rme_in.cap"})
+
+
+RME_NODES = rme_module_nodes()
+
+
+def is_rme_node(name):
+    return isinstance(name, str) and ("RME_ADI" in name or name in RME_NODES)
+
+
+def parse_pw_top(out, *, rme=False):
+    """Parse `pw-top -b -n 2` output into {node_key: err_int}.
+
+    - Skips rows whose W/Q is '???' (or '---') to avoid fake ERR=0 resets from
+      unmeasured initial frames.
+    - When a node appears in multiple measured frames, keeps the latest value.
+    - Excludes RME nodes whenever rme is False.
+    """
+    rows = {}
+    hdr = None
+    for line in (out or "").splitlines():
+        if line.startswith("S ") and "FORMAT" in line and "NAME" in line:
+            hdr = (line.index("FORMAT"), line.index("NAME"))
+            continue
+        if not hdr or len(line) < hdr[1]:
+            continue
+        cols = line[:hdr[0]].split()
+        if len(cols) < 9 or not cols[1].isdigit():
+            continue
+        wq = cols[6]
+        if wq in UNMEASURED_WQ:
+            continue
+        name = line[hdr[1]:].strip().lstrip("+").strip()
+        if not name:
+            continue
+        if not rme and is_rme_node(name):
+            continue
+        try:
+            err = int(cols[8])
+        except ValueError:
+            continue
+        rows[f"{name}#{cols[1]}"] = err
+    return rows
+
+
+def poll_pw_top(*, rme=False, timeout=10):
+    """Run `pw-top -b -n 2` (read-only) and parse per-node ERR counts."""
+    try:
+        r = sp.run(["pw-top", "-b", "-n", "2"], capture_output=True, text=True, timeout=timeout)
+        out = r.stdout
+    except (OSError, sp.TimeoutExpired):
+        out = ""
+    return parse_pw_top(out, rme=rme)
+
+
+class ErrTracker:
+    """Tracks per-node ERR baselines and deltas across polls.
+
+    Vanished nodes are dropped from the active baseline so that if they
+    reappear later, they are re-baselined cleanly without false resets.
+    """
+
+    def __init__(self):
+        self.baseline = {}
+        self.totals = {}
+        self.total_errors = 0
+        self.polls = 0
+
+    def update(self, snapshot, *, ts=None):
+        self.polls += 1
+        snap = dict(snapshot)
+        prev_keys = set(self.baseline)
+        cur_keys = set(snap)
+
+        vanished = sorted(prev_keys - cur_keys)
+        for k in vanished:
+            del self.baseline[k]
+
+        added = sorted(cur_keys - prev_keys)
+        deltas = {}
+        rebaselined = []
+
+        for k in added:
+            self.baseline[k] = snap[k]
+
+        for k in sorted(cur_keys & prev_keys):
+            cur_v = snap[k]
+            prev_v = self.baseline[k]
+            if cur_v >= prev_v:
+                d = cur_v - prev_v
+                if d > 0:
+                    deltas[k] = d
+                    self.totals[k] = self.totals.get(k, 0) + d
+                    self.total_errors += d
+            else:
+                rebaselined.append(k)
+            self.baseline[k] = cur_v
+
+        return {
+            "poll": self.polls,
+            "ts": ts or time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "nodes": snap,
+            "deltas": deltas,
+            "delta_total": sum(deltas.values()),
+            "total_errors": self.total_errors,
+            "added": added,
+            "vanished": vanished,
+            "rebaselined": rebaselined,
+        }
+
+
+def parse_args(argv):
+    for a in argv:
+        if a in ("-h", "--help"):
+            return "help", None
+    opts = {"json": False, "count": 0, "interval": 2.0}
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--json":
+            opts["json"] = True
+            i += 1
+        elif a == "--once":
+            opts["count"] = 1
+            i += 1
+        elif a == "--count":
+            if i + 1 >= len(argv):
+                return "bad", "--count requires a value"
+            try:
+                n = int(argv[i + 1])
+                if n < 0:
+                    return "bad", f"--count {argv[i + 1]} (must be >= 0)"
+            except ValueError:
+                return "bad", f"--count {argv[i + 1]} (not an integer)"
+            opts["count"] = n
+            i += 2
+        elif a == "--interval":
+            if i + 1 >= len(argv):
+                return "bad", "--interval requires a value"
+            try:
+                iv = float(argv[i + 1])
+                if iv <= 0:
+                    return "bad", f"--interval {argv[i + 1]} (must be > 0)"
+            except ValueError:
+                return "bad", f"--interval {argv[i + 1]} (not a number)"
+            opts["interval"] = iv
+            i += 2
+        else:
+            return "bad", a
+    return "ok", opts
+
+
+def format_sample_text(ev):
+    parts = [f"[{ev['ts']}] poll #{ev['poll']}: {len(ev['nodes'])} nodes, +{ev['delta_total']} err (total {ev['total_errors']})"]
+    for k, d in sorted(ev["deltas"].items()):
+        parts.append(f"  +ERR {k}: +{d} (now {ev['nodes'][k]})")
+    if ev["vanished"]:
+        parts.append("  vanished (re-baselined): " + ", ".join(ev["vanished"]))
+    if ev["rebaselined"]:
+        parts.append("  counter reset (re-baselined): " + ", ".join(ev["rebaselined"]))
+    return "\n".join(parts)
+
+
+def main(argv=None):
+    kind, val = parse_args(sys.argv[1:] if argv is None else argv)
+    if kind == "help":
+        print(USAGE, end="")
+        return 0
+    if kind == "bad":
+        print(f"pw-err-watch: unknown argument: {val}", file=sys.stderr)
+        print(USAGE, end="", file=sys.stderr)
+        return 2
+
+    opts = val
+    rme_on = rme_present()
+    tracker = ErrTracker()
+    samples = []
+    count = opts["count"]
+    interval = opts["interval"]
+    as_json = opts["json"]
+
+    try:
+        while True:
+            t0 = time.monotonic()
+            snap = poll_pw_top(rme=rme_on)
+            ev = tracker.update(snap)
+            if count > 0:
+                samples.append(ev)
+                if not as_json:
+                    print(format_sample_text(ev), flush=True)
+                if tracker.polls >= count:
+                    break
+            else:
+                if as_json:
+                    print(json.dumps(ev, allow_nan=False), flush=True)
+                else:
+                    print(format_sample_text(ev), flush=True)
+            elapsed = time.monotonic() - t0
+            if interval > elapsed:
+                time.sleep(interval - elapsed)
+    except KeyboardInterrupt:
+        pass
+
+    if as_json and count > 0:
+        report = {
+            "rme_module": "on" if rme_on else "off",
+            "polls": tracker.polls,
+            "total_errors": tracker.total_errors,
+            "totals": tracker.totals,
+            "nodes": tracker.baseline,
+            "samples": samples,
+        }
+        print(json.dumps(report, indent=2, allow_nan=False))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
