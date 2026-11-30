@@ -1,7 +1,8 @@
 # Phase 1 plan: realtime and latency foundation
 
-Status: blueprint. Nothing in this document is implemented yet, and writing it changed nothing on any
-machine. Every command below is the design for later work, except the read-only checks in section 6.
+Status: blueprint. Nothing in this document changes system settings yet. Every command below is the
+design for later work, except the read-only telemetry already on master in section 4.1
+(`omarchy-studio status --graph` and `pw-err-watch` `driver`) and the read-only checks in section 6.
 
 Phase 1 turns a stock Omarchy install into a low-latency audio workstation with one command, and takes
 it back with one command. It has five parts:
@@ -382,8 +383,8 @@ Phase 1 adds. The widget must not read any key that is not in one of the two lis
 
 ### 4.1 What the sources print today (master)
 
-All three print JSON on stdout. `audio-doctor` and `pw-err-watch` dump with `allow_nan=False`, so a
-missing measurement is `null`, never `NaN` or `-Infinity`.
+All three print JSON on stdout with `allow_nan=False`, so a missing measurement is `null`, never
+`NaN` or `-Infinity`.
 
 **`audio-doctor --json`** (about 1.5 s, because it meters every sink and stream). One object:
 
@@ -412,7 +413,9 @@ here for reading):
 ```json
 {"poll": 3, "ts": "2026-01-01T20:00:06", "nodes": {"<node name>#<id>": 0},
  "deltas": {}, "delta_total": 0, "total_errors": 0,
- "added": [], "vanished": [], "rebaselined": []}
+ "added": [], "vanished": [], "rebaselined": [],
+ "driver": {"name": "<driver node>", "id": 50, "quantum": 1024, "rate": 48000,
+            "latency_ms": 21.33, "dsp_load": 0.0, "busy_over_quantum": 0.0, "xruns": 0}}
 ```
 
 | Key | Type | Meaning |
@@ -424,6 +427,7 @@ here for reading):
 | `delta_total` | int | sum of `deltas` |
 | `total_errors` | int | sum of all deltas since the watcher started |
 | `added`, `vanished`, `rebaselined` | lists of keys | nodes that appeared (baselined at their current counter, so earlier errors are not counted), disappeared, or whose counter went down (re-baselined, no delta) |
+| `driver` | object (optional) | active graph driver from the last measured `pw-top` frame, omitted when no measured driver is present (RME rows gated on `modules/rme-adi2/detect`). Keys: `name` (string), `id` (int), `quantum` (int), `rate` (int), `latency_ms` (number, `round(quantum / rate * 1000, 2)`), `dsp_load` (number or `null`, `B/Q`), `busy_over_quantum` (same value as `dsp_load`), `xruns` (int or `null`, driver `ERR` counter). |
 
 The first poll is the baseline: its `delta_total` is 0 by construction. The xrun counter is
 `total_errors` of the latest line, counted from when the widget started the watcher. "xruns in the
@@ -440,11 +444,12 @@ Counted, `--count N` (N >= 1) or `--once`. One object, printed at the end:
 | `totals` | object, node key to its summed deltas |
 | `nodes` | object, node key to the last ERR counter |
 | `samples` | list of poll objects, each with the streaming keys above |
+| `driver` | object (optional), the last poll's `driver` object; omitted when the last poll had no measured driver |
 
 `--once` is a single baseline poll, so its `total_errors` is always 0. The widget does not use it
 to count xruns.
 
-**`omarchy-studio --json status`** (about 50 ms). One object:
+**`omarchy-studio --json status [--graph] [--no-audio]`** (about 50 ms plain; about 1 s with `--graph`). One object:
 
 | Key | Type | Widget use |
 |---|---|---|
@@ -461,35 +466,17 @@ to count xruns.
 | `hardware.cpu.hybrid` | bool | used by section 3.3, not by the widget |
 | `hardware.cpu.groups` | list of `{type, cpus, logical, physical_cores, max_mhz}` | used by section 3.3. `max_mhz` may be absent |
 | `hardware.audio`, `hardware.gpu`, `hardware.notes` | lists | not used |
+| `graph` | object (`{quantum, rate, force_quantum, force_rate, allowed_rates, latency_ms, dsp_load}`) | always present as an object (never `null`). Plain `status` and `--no-audio` run no PipeWire tool and set every `graph` value to `null` (`--no-audio` wins over `--graph`). With `--graph` (and without `--no-audio`), one passive `pw-metadata -n settings 0` and one `pw-top -b -n 2` populate it: `quantum` and `rate` are effective values (a non-zero `force_*` wins over plain `clock.*`), `force_quantum` and `force_rate` are ints or `null`, `allowed_rates` is a list of ints or `null`, `latency_ms` is `round(quantum / rate * 1000, 2)` or `null`, and `dsp_load` is the measured driver's `B/Q` or `null`. Any value PipeWire does not give stays `null`. |
 
 Cadence: every 10 s.
 
 ### 4.2 What Phase 1 adds (proposed, additive)
 
-No source today reports session state, quantum, rate, latency or DSP load. Phase 1 adds them
-without renaming or removing any existing key:
+`graph` in `omarchy-studio status --graph` and `driver` in `pw-err-watch` are already implemented on
+master (section 4.1). No source today reports session state. Phase 1 adds it without renaming or
+removing any existing key:
 
-1. `omarchy-studio --json status` gains `session` (section 1.6, without `command`) and `graph`:
-
-   ```json
-   "graph": {
-     "rate": 48000,
-     "quantum": 1024,
-     "force_rate": 0,
-     "force_quantum": 128,
-     "allowed_rates": [44100, 48000, 88200, 96000, 176400, 192000],
-     "latency_ms": 2.67
-   }
-   ```
-
-   All values come from one passive `pw-metadata -n settings 0` read. `latency_ms` is
-   `effective quantum / effective rate * 1000`, where a non-zero `force_*` value wins over the plain
-   value. When that read fails, `graph` is `null` and the widget shows a dash.
-
-2. `pw-err-watch --json` gains an optional `driver` object on each poll line:
-   `{"name": "<driver node>", "quantum": 128, "rate": 48000, "busy_over_quantum": 0.31}`, parsed from
-   the same `pw-top` run it already makes (the B/Q column). `busy_over_quantum` is the DSP load. The
-   key is absent when `pw-top` gives no measured driver row.
+1. `omarchy-studio --json status` gains `session` (section 1.6, without `command`).
 
 ### 4.3 Widget model
 

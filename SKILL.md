@@ -28,7 +28,7 @@ omarchy-studio install [--start|--no-start] [--force] [--link] [--first-run [--n
 omarchy-studio install --first-run [--no-audio] [--json]         # install + full hardware and baseline report
 omarchy-studio install --install-deps --dry-run [--json]         # print missing required pacman command; runs nothing, no sudo
 omarchy-studio undo                                              # run uninstall.sh (keeps ~/.local/state/omarchy-studio/)
-omarchy-studio status [--json]                                   # installed manifest, commands, watch unit, modules, hardware
+omarchy-studio status [--graph] [--no-audio] [--json]            # installed state, hardware, and graph object (nulls unless --graph)
 omarchy-studio detect [--json]                                   # read-only hardware report: audio, CPU P/E topology, GPU
 omarchy-studio first-run [--no-audio] [--json]                   # hardware + read-only baseline recs (plays nothing; names audit)
 omarchy-studio doctor [--audit] [--json]                         # passive audio-doctor then config-audit (--audit: config only)
@@ -36,6 +36,7 @@ omarchy-studio update [--apply] [--json]                         # version, loca
 omarchy-studio help | -h | --help                                # usage without running
 ```
 
+- `status` always includes the `graph` object (`quantum`, `rate`, `force_quantum`, `force_rate`, `allowed_rates`, `latency_ms`, `dsp_load`). Plain `status` runs no PipeWire tool and sets every `graph` value to `null`. `status --graph` reads it live with one passive `pw-metadata -n settings 0` and one `pw-top -b -n 2` (read-only, plays nothing, ~1 s; missing values stay `null`). `--no-audio` skips PipeWire tools and forces all `graph` values to `null` (wins over `--graph`).
 - `first-run` is read-only and plays nothing: by default it adds one passive `pw-metadata -n settings 0` read for the live graph clock; `--no-audio` reads `/proc`, `/sys`, and config files only (no PipeWire tool, safe under an audio hold). It names `omarchy-audio-audit --first-run` as the next step and never starts it.
 - Fresh-install migration marking: when neither the install manifest nor `~/.local/state/omarchy-studio/migrations/` existed before `omarchy-studio install`, bundled migrations are recorded as applied once the manifest is written (even if `install.sh` exits 1 after placing the kit), without running them, so `omarchy-studio update` shows none pending. Reinstalls, upgrades, and reinstalls after `undo` (which keeps `~/.local/state/omarchy-studio/`) are not fresh installs, so pending migrations remain pending for `omarchy-studio update --apply`.
 - Exit codes: `0` ok, `1` finding or failed step, `2` bad usage (nothing run). `status`, `detect`, `first-run`, `doctor`, and `update` never change audio settings. `undo` never uses sudo; `install` uses sudo only for the single `sudo pacman -S --needed ...` call of `--install-deps` without `--dry-run` (with `--json`, `--install-deps` requires `--dry-run`, exit 2 otherwise).
@@ -66,16 +67,32 @@ Verify a new loopback flag set without restarting PipeWire: `pw-loopback` agains
 
 ## pw-err-watch: watch PipeWire per-node ERR counters
 
-`audit/pw-err-watch` is a read-only PipeWire per-node `ERR` watcher backed by `pw-top -b -n 2`. It skips unmeasured rows (`W/Q` of `???` or `---`) so initial frames never cause fake `ERR=0` resets, re-baselines cleanly when nodes vanish and reappear, and gates RME nodes on `modules/rme-adi2/detect`.
+`audit/pw-err-watch` is a read-only PipeWire per-node `ERR` watcher backed by `pw-top -b -n 2`. It skips unmeasured rows (`W/Q` of `???` or `---`) so initial frames never cause fake `ERR=0` resets, re-baselines cleanly when nodes vanish and reappear, and gates RME nodes on `modules/rme-adi2/detect`. Each poll also reads the active graph `driver` object (`name`, `id`, `quantum`, `rate`, `latency_ms`, `dsp_load`, `busy_over_quantum`, `xruns`) from the last measured `pw-top` frame, omitted when no measured driver is present. Counted reports (`--once` / `--count N`) also carry the last poll's `driver` at the top level.
 
 ```
 audit/pw-err-watch                     # watch until Ctrl-C (default 2.0 s interval)
 audit/pw-err-watch --once              # poll once and exit (= --count 1)
 audit/pw-err-watch --count 5           # run N polls and exit
 audit/pw-err-watch --interval 1.0      # seconds between polls (default 2.0)
-audit/pw-err-watch --once --json       # single JSON report (omit --once/--count for streaming JSON lines)
+audit/pw-err-watch --once --json       # single JSON report with optional driver object (omit --once/--count for streaming JSON lines)
 audit/pw-err-watch -h | --help         # usage without running pw-top
 ```
+
+## plugin-inventory: read-only native and yabridge plugin scanner
+
+`audit/plugin-inventory` scans standard Linux native plugin directories (`~/.lv2`, `/usr/lib/lv2`, `~/.clap`, `/usr/lib/clap`, `~/.vst3`, `/usr/lib/vst3`, `~/.vst`, `/usr/lib/vst`) and parses `yabridgectl status` when installed. It never launches Wine, never loads plugins, plays no audio, and writes no files. Output contains privacy-safe aggregate counts and path categories (no raw private paths or plugin names).
+
+```
+audit/plugin-inventory                       # read-only text summary (native + yabridge)
+audit/plugin-inventory --json                # strict RFC 8259 JSON (schema omarchy-studio.plugin-inventory.v1)
+audit/plugin-inventory --no-yabridge         # skip yabridgectl status check
+audit/plugin-inventory --lv2-dir DIR         # override search dir (repeatable; also --clap-dir, --vst3-dir, --vst2-dir)
+audit/plugin-inventory --yabridgectl PATH    # override yabridgectl binary (or 'none' to disable)
+audit/plugin-inventory -h | --help           # usage without scanning
+```
+
+- Top-level JSON keys: `schema`, `tool`, `read_only`, `totals` (`native`, `bridged`, `all`), `native` (`total`, `by_format`, `by_scope`, `skipped_yabridge_dirs`, `directories`), `yabridge` (`available`, `status`, `total`, `directories_count`, `by_format`, `by_status`, `by_arch`, `by_path_category`, `host_64_present`, `host_32_present`, `chainloaders`), `warnings`.
+- `yabridge.status` degrades cleanly across `ok`, `absent`, `skipped`, and `error`. Environment overrides: `PLUGIN_INVENTORY_LV2_DIRS`, `PLUGIN_INVENTORY_CLAP_DIRS`, `PLUGIN_INVENTORY_VST3_DIRS`, `PLUGIN_INVENTORY_VST2_DIRS`, `PLUGIN_INVENTORY_YABRIDGECTL`.
 
 ## omarchy-audio-audit: baseline, first install, power checks
 
