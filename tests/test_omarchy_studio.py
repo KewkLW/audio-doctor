@@ -218,6 +218,28 @@ class HardwareFixtureTests(unittest.TestCase):
         for word in ("RME", "ADI", "rror", "Traceback"):
             self.assertNotIn(word, out)
 
+    def test_cli_on_a_machine_without_the_rme(self):
+        # The command itself, end to end, on a fixture machine with no RME: clean report, exit 0.
+        self.hybrid_intel()
+        home = os.path.join(self.root, "scratch-home")
+        os.makedirs(home)
+        env = {**os.environ, "OMARCHY_STUDIO_SYSROOT": self.root, "HOME": home,
+               "XDG_DATA_HOME": os.path.join(home, "share"), "XDG_CONFIG_HOME": os.path.join(home, "cfg")}
+        for args in (["detect"], ["status"], ["--json", "detect"], ["status", "--json"]):
+            r = sp.run([CLI, *args], env=env, capture_output=True, text=True, stdin=sp.DEVNULL, timeout=60)
+            self.assertEqual(r.returncode, 0, (args, r.stderr))
+            self.assertEqual(r.stderr, "", args)
+            for word in ("RME", "ADI-2", "Traceback", "rror", "00000000"):
+                self.assertNotIn(word, r.stdout, (args, word))
+            if "--json" in args:
+                hw = json.loads(r.stdout)["hardware"]
+                self.assertEqual([c["name"] for c in hw["audio"]], ["Acme Studio Iface", "HDA Intel PCH", "HDA NVidia"])
+                self.assertEqual([g["type"] for g in hw["cpu"]["groups"]], ["P-core", "E-core"])
+            else:
+                self.assertIn("P-core  cpus 0-3", r.stdout)
+                self.assertIn("card0: NVIDIA", r.stdout)
+        self.assertEqual(os.listdir(home), [])
+
     def test_cpulist_and_serial_cleaning(self):
         self.assertEqual(self.m.parse_cpulist("0-2,5,7-8"), [0, 1, 2, 5, 7, 8])
         self.assertEqual(self.m.parse_cpulist("junk"), [])

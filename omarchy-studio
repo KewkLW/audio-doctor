@@ -317,7 +317,13 @@ def notes_for(hw):
     return notes
 
 
-def detect_hardware(root="/"):
+def sysroot():
+    # Test hook: read /proc and /sys under this directory instead (a fixture tree). Detection only.
+    return os.environ.get("OMARCHY_STUDIO_SYSROOT") or "/"
+
+
+def detect_hardware(root=None):
+    root = root or sysroot()
     hw = {"audio": detect_audio(root), "cpu": detect_cpu(root), "gpu": detect_gpu(root)}
     hw["notes"] = notes_for(hw)
     return hw
@@ -565,7 +571,7 @@ def cmd_install(opts, js):
     if js and "--start" not in args:
         args.append("--no-start")   # never prompt when the output is for a machine
     if not js:
-        print(f"== install.sh {' '.join(args)}".rstrip())
+        print(f"== install.sh {' '.join(args)}".rstrip(), flush=True)
     rc, out = run_script("install.sh", args, js)
     if out and not js:
         print(out, file=sys.stderr)
@@ -580,7 +586,7 @@ def cmd_install(opts, js):
 
 def cmd_undo(opts, js):
     if not js:
-        print("== uninstall.sh")
+        print("== uninstall.sh", flush=True)
     rc, out = run_script("uninstall.sh", [], js)
     if js:
         emit(js, {"command": "undo", "exit": rc, "output": out})
