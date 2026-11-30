@@ -6,6 +6,7 @@ cause fake ERR=0 resets, and re-baselines cleanly whenever nodes vanish and
 reappear. RME ADI-2 nodes are gated on modules/rme-adi2/detect.
 """
 import json
+import math
 import os
 import re
 import subprocess as sp
@@ -18,6 +19,11 @@ USAGE = """usage: pw-err-watch [options]
   --count N           number of polls (default: 0 = watch until Ctrl-C)
   --interval SECS     seconds between polls (default: 2.0)
   --json              machine-readable JSON output
+
+Each poll also reads the graph driver from the same pw-top run: "driver" is
+{name, id, quantum, rate, latency_ms, dsp_load, busy_over_quantum, xruns}
+from the last measured frame, or absent when pw-top shows no measured driver.
+The counted report (--count N / --once) also carries the last poll's "driver".
 """
 
 UNMEASURED_WQ = frozenset({"???", "---"})
@@ -94,14 +100,84 @@ def parse_pw_top(out, *, rme=False):
     return rows
 
 
+def _num(s, kind):
+    try:
+        v = kind(s)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) else None
+
+
+def parse_driver(out, *, rme=False):
+    """The graph driver from `pw-top -b -n 2` output, or None.
+
+    Only the last frame counts (the first one is unmeasured). A driver row is a
+    measured row (W/Q and B/Q not '???'/'---') whose NAME has no '+' prefix and
+    whose QUANT and RATE are > 0. With several drivers, the one with the most
+    measured followers wins, then the first one listed. RME rows are skipped
+    unless rme is True. latency_ms = quantum / rate * 1000; dsp_load is B/Q;
+    xruns is the driver's ERR counter. Every number is finite (strict JSON).
+    """
+    frames = []
+    hdr = None
+    for line in (out or "").splitlines():
+        if line.startswith("S ") and "FORMAT" in line and "NAME" in line:
+            hdr = (line.index("FORMAT"), line.index("NAME"))
+            frames.append([])
+            continue
+        if not hdr or len(line) < hdr[1]:
+            continue
+        cols = line[:hdr[0]].split()
+        if len(cols) < 9 or not cols[1].isdigit():
+            continue
+        measured = cols[6] not in UNMEASURED_WQ and cols[7] not in UNMEASURED_WQ
+        raw = line[hdr[1]:].strip()
+        follower = raw.startswith("+")
+        name = raw.lstrip("+").strip()
+        if name:
+            frames[-1].append((follower, measured, name, cols))
+    if not frames:
+        return None
+    drivers = []      # [name, cols, quantum, rate, measured followers]
+    current = None    # the driver the next '+' rows follow; None after an unusable or hidden driver
+    for follower, measured, name, cols in frames[-1]:
+        if follower:
+            if current is not None and measured:
+                current[4] += 1
+            continue
+        quant, rate = _num(cols[2], int), _num(cols[3], int)
+        if not measured or (not rme and is_rme_node(name)) or not quant or not rate or quant <= 0 or rate <= 0:
+            current = None
+            continue
+        current = [name, cols, quant, rate, 0]
+        drivers.append(current)
+    if not drivers:
+        return None
+    name, cols, quant, rate, _ = max(drivers, key=lambda d: d[4])   # max keeps the first on ties
+    load = _num(cols[7], float)
+    return {
+        "name": name,
+        "id": int(cols[1]),
+        "quantum": quant,
+        "rate": rate,
+        "latency_ms": round(quant / rate * 1000, 2),
+        "dsp_load": load,
+        "busy_over_quantum": load,
+        "xruns": _num(cols[8], int),
+    }
+
+
+def run_pw_top(timeout=10):
+    """One read-only `pw-top -b -n 2` run; '' when pw-top is missing or hangs."""
+    try:
+        return sp.run(["pw-top", "-b", "-n", "2"], capture_output=True, text=True, timeout=timeout).stdout
+    except (OSError, sp.TimeoutExpired):
+        return ""
+
+
 def poll_pw_top(*, rme=False, timeout=10):
     """Run `pw-top -b -n 2` (read-only) and parse per-node ERR counts."""
-    try:
-        r = sp.run(["pw-top", "-b", "-n", "2"], capture_output=True, text=True, timeout=timeout)
-        out = r.stdout
-    except (OSError, sp.TimeoutExpired):
-        out = ""
-    return parse_pw_top(out, rme=rme)
+    return parse_pw_top(run_pw_top(timeout), rme=rme)
 
 
 class ErrTracker:
@@ -203,6 +279,11 @@ def parse_args(argv):
 
 def format_sample_text(ev):
     parts = [f"[{ev['ts']}] poll #{ev['poll']}: {len(ev['nodes'])} nodes, +{ev['delta_total']} err (total {ev['total_errors']})"]
+    drv = ev.get("driver")
+    if drv:
+        load = "n/a" if drv["dsp_load"] is None else f"{drv['dsp_load']:.2f}"
+        parts.append(f"  driver {drv['name']}: quantum {drv['quantum']} @ {drv['rate']} Hz"
+                     f" ({drv['latency_ms']} ms), DSP load {load}, xruns {drv['xruns']}")
     for k, d in sorted(ev["deltas"].items()):
         parts.append(f"  +ERR {k}: +{d} (now {ev['nodes'][k]})")
     if ev["vanished"]:
@@ -233,8 +314,11 @@ def main(argv=None):
     try:
         while True:
             t0 = time.monotonic()
-            snap = poll_pw_top(rme=rme_on)
-            ev = tracker.update(snap)
+            out = run_pw_top()
+            ev = tracker.update(parse_pw_top(out, rme=rme_on))
+            drv = parse_driver(out, rme=rme_on)
+            if drv is not None:
+                ev["driver"] = drv
             if count > 0:
                 samples.append(ev)
                 if not as_json:
@@ -261,6 +345,9 @@ def main(argv=None):
             "nodes": tracker.baseline,
             "samples": samples,
         }
+        last = samples[-1].get("driver") if samples else None
+        if last is not None:
+            report["driver"] = last
         print(json.dumps(report, indent=2, allow_nan=False))
     return 0
 
