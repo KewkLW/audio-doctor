@@ -1,0 +1,594 @@
+#!/usr/bin/env python3
+"""omarchy-studio-stems: read-only stem delivery validator and manifest generator.
+
+Scans WAV stems (a directory of *.wav files, or WAV files named directly) with the
+Python stdlib 'wave' module and checks that they form a consistent delivery:
+
+  - sample rate is the same on every stem (a mismatch is an error)
+  - stem lengths line up to the sample (a mismatch is an error; --tolerance-ms relaxes it)
+  - bit depth and channel count are reported; a mix of them is a warning
+  - per stem peak dBFS and RMS dBFS; a peak at or above -0.1 dBFS is flagged as clipping
+  - a stem (or one channel of a stem) that is all digital zero is flagged as silent
+  - empty, truncated, corrupt, non-PCM (float, A-law, mu-law, ...) and unsupported
+    files are reported per file, never crash the run
+
+Optional delivery spec: --rate HZ, --bits N, --channels N turn a deviation into an error.
+
+Hard safety guarantees:
+- 100% read-only: every file is opened 'rb'. Nothing is written, renamed or deleted,
+  no manifest file is written (the manifest goes to stdout; redirect it yourself).
+- NEVER plays audio, opens no audio stream, touches no audio device or PipeWire.
+- Pure Python stdlib, no subprocesses.
+"""
+import array
+import hashlib
+import json
+import math
+import os
+import re
+import struct
+import sys
+import wave
+
+PROG = "omarchy-studio-stems"
+SCHEMA = "omarchy-studio.stems.v1"
+
+CLIP_DBFS = -0.1
+CHUNK_FRAMES = 65536
+WAV_EXTS = (".wav", ".wave")
+
+# WAVE format tags (mmreg.h) for a readable message when a file is not PCM.
+FORMAT_TAGS = {
+    0x0001: "PCM",
+    0x0002: "Microsoft ADPCM",
+    0x0003: "IEEE float",
+    0x0006: "A-law",
+    0x0007: "mu-law",
+    0x0011: "IMA ADPCM",
+    0x0055: "MPEG Layer 3",
+    0xFFFE: "WAVE_FORMAT_EXTENSIBLE",
+}
+
+USAGE = f"""usage: {PROG} [options] PATH [PATH ...]
+
+Read-only stem delivery validator and manifest generator. PATH is a directory
+(every *.wav / *.wave file in it, not recursive) or a WAV file. Never plays audio,
+never modifies a file.
+
+Checks: sample rate consistency, bit depth, channel count, length alignment,
+peak and RMS dBFS per stem, clipping (peak >= {CLIP_DBFS} dBFS), silent stems
+and silent channels, empty / truncated / corrupt / non-PCM files.
+
+Options:
+  --json               strict RFC 8259 JSON delivery manifest on stdout
+  --rate HZ            required sample rate (deviation is an error)
+  --bits N             required bit depth: 8, 16, 24 or 32 (deviation is an error)
+  --channels N         required channel count (deviation is an error)
+  --tolerance-ms MS    allowed stem length difference in milliseconds (default 0:
+                       stems must match to the sample)
+  -h, --help           print this usage and exit 0
+
+Exit: 0 delivery is clean (warnings allowed), 1 errors found or nothing readable,
+2 bad usage (nothing was read).
+"""
+
+
+class UsageError(Exception):
+    pass
+
+
+def _positive_int(opt, raw):
+    try:
+        val = int(raw, 10)
+    except (TypeError, ValueError):
+        raise UsageError(f"{opt} needs a positive integer, got: {raw!r}")
+    if val <= 0:
+        raise UsageError(f"{opt} needs a positive integer, got: {raw!r}")
+    return val
+
+
+def _tolerance(raw):
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        raise UsageError(f"--tolerance-ms needs a number >= 0, got: {raw!r}")
+    if not math.isfinite(val) or val < 0:
+        raise UsageError(f"--tolerance-ms needs a number >= 0, got: {raw!r}")
+    return val
+
+
+VALUE_OPTS = ("--rate", "--bits", "--channels", "--tolerance-ms")
+
+
+def parse_args(argv):
+    """-> dict(paths, json, help, rate, bits, channels, tolerance_ms). Raises UsageError."""
+    opts = {"paths": [], "json": False, "help": False, "rate": None, "bits": None,
+            "channels": None, "tolerance_ms": 0.0}
+    i = 0
+    only_paths = False
+    while i < len(argv):
+        arg = argv[i]
+        i += 1
+        if only_paths:
+            opts["paths"].append(arg)
+            continue
+        if arg == "--":
+            only_paths = True
+            continue
+        if arg == "--json":
+            opts["json"] = True
+            continue
+        if arg in ("-h", "--help"):
+            opts["help"] = True
+            continue
+        name, eq, val = arg.partition("=")
+        if name in VALUE_OPTS:
+            if not eq:
+                if i >= len(argv):
+                    raise UsageError(f"{name} needs a value")
+                val = argv[i]
+                i += 1
+            if name == "--rate":
+                opts["rate"] = _positive_int(name, val)
+            elif name == "--bits":
+                bits = _positive_int(name, val)
+                if bits not in (8, 16, 24, 32):
+                    raise UsageError(f"--bits must be 8, 16, 24 or 32, got: {val!r}")
+                opts["bits"] = bits
+            elif name == "--channels":
+                opts["channels"] = _positive_int(name, val)
+            else:
+                opts["tolerance_ms"] = _tolerance(val)
+            continue
+        if arg.startswith("-") and arg != "-":
+            raise UsageError(f"unknown option: {arg}")
+        opts["paths"].append(arg)
+    if not opts["help"] and not opts["paths"]:
+        raise UsageError("missing PATH (a directory of WAV stems or WAV files)")
+    return opts
+
+
+def tilde(path, home=None):
+    """Replace the user's home prefix with '~' so private paths never leak into reports."""
+    h = home if home is not None else (os.environ.get("HOME") or "")
+    if not isinstance(path, str) or not h or h == "/":
+        return path
+    return re.sub(re.escape(h.rstrip("/")) + r"(?=/|$)", "~", path)
+
+
+def dbfs(ratio):
+    """Amplitude ratio to full scale -> dBFS, None for digital silence."""
+    if ratio <= 0:
+        return None
+    return 20.0 * math.log10(ratio)
+
+
+def r2(val):
+    return None if val is None else round(val, 2) + 0.0
+
+
+def sniff_format_tag(path):
+    """Read the RIFF fmt chunk directly -> (format_tag, bits) or (None, None). Read-only."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(12)
+            if len(head) < 12 or head[:4] not in (b"RIFF", b"RIFX") or head[8:12] != b"WAVE":
+                return None, None
+            end = "<" if head[:4] == b"RIFF" else ">"
+            for _ in range(64):
+                hdr = f.read(8)
+                if len(hdr) < 8:
+                    return None, None
+                cid = hdr[:4]
+                (size,) = struct.unpack(end + "I", hdr[4:])
+                if cid == b"fmt ":
+                    body = f.read(min(size, 40))
+                    if len(body) < 16:
+                        return None, None
+                    tag, _ch, _rate, _bps, _align, bits = struct.unpack(end + "HHIIHH", body[:16])
+                    if tag == 0xFFFE and len(body) >= 26:
+                        (sub,) = struct.unpack(end + "H", body[24:26])
+                        return (0xFFFE, sub), bits
+                    return tag, bits
+                f.seek(size + (size & 1), 1)
+    except (OSError, struct.error):
+        pass
+    return None, None
+
+
+def describe_tag(tag):
+    if isinstance(tag, tuple):
+        sub = tag[1]
+        return f"WAVE_FORMAT_EXTENSIBLE with {FORMAT_TAGS.get(sub, f'format 0x{sub:04x}')} subformat"
+    return FORMAT_TAGS.get(tag, f"format 0x{tag:04x}")
+
+
+def _int32_code():
+    for code in ("i", "l"):
+        if array.array(code).itemsize == 4:
+            return code
+    raise RuntimeError("no 4-byte array type on this platform")
+
+
+INT32 = _int32_code()
+U8_TO_S8 = bytes(((x - 128) & 0xFF) for x in range(256))
+
+
+def decode(raw, width):
+    """Little-endian PCM bytes -> (array of signed ints, full scale for that array)."""
+    if width == 1:
+        return array.array("b", raw.translate(U8_TO_S8)), 128
+    if width == 2:
+        a = array.array("h", raw)
+        if sys.byteorder == "big":
+            a.byteswap()
+        return a, 32768
+    if width == 3:
+        n = len(raw) // 3
+        buf = bytearray(n * 4)
+        buf[1::4] = raw[0::3]
+        buf[2::4] = raw[1::3]
+        buf[3::4] = raw[2::3]
+        a = array.array(INT32, bytes(buf))
+        if sys.byteorder == "big":
+            a.byteswap()
+        return a, 2147483648
+    if width == 4:
+        a = array.array(INT32, raw)
+        if sys.byteorder == "big":
+            a.byteswap()
+        return a, 2147483648
+    raise ValueError(f"unsupported sample width {width}")
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def _issue(severity, code, message):
+    return {"severity": severity, "code": code, "message": message}
+
+
+def analyze_stem(path, home=None):
+    """Read one WAV file (read-only) -> stem record. Never raises for bad audio."""
+    rec = {
+        "file": os.path.basename(path),
+        "path": tilde(path, home),
+        "size_bytes": None,
+        "sha256": None,
+        "readable": False,
+        "format": None,
+        "sample_rate": None,
+        "bits": None,
+        "channels": None,
+        "frames": None,
+        "duration_s": None,
+        "peak_dbfs": None,
+        "rms_dbfs": None,
+        "channel_peak_dbfs": [],
+        "clipping": False,
+        "silent": False,
+        "status": "error",
+        "issues": [],
+    }
+    issues = rec["issues"]
+    try:
+        rec["size_bytes"] = os.path.getsize(path)
+        rec["sha256"] = sha256_file(path)
+    except OSError as e:
+        issues.append(_issue("error", "unreadable", f"cannot read file: {e.strerror or e}"))
+        return rec
+    if rec["size_bytes"] == 0:
+        issues.append(_issue("error", "empty-file", "file is empty (0 bytes)"))
+        return rec
+
+    # Check the format tag ourselves first: newer 'wave' versions open IEEE float
+    # files too, and their samples must not be measured as integer PCM.
+    tag, bits = sniff_format_tag(path)
+    if tag is not None and tag != 1 and tag != (0xFFFE, 1):
+        rec["format"] = describe_tag(tag)
+        issues.append(_issue("error", "non-pcm",
+                             f"not integer PCM ({describe_tag(tag)}"
+                             + (f", {bits}-bit" if bits else "") + "); convert to PCM WAV"))
+        return rec
+    try:
+        w = wave.open(path, "rb")
+    except (wave.Error, EOFError, struct.error, ValueError) as e:
+        issues.append(_issue("error", "corrupt", f"not a readable WAV file: {e or type(e).__name__}"))
+        return rec
+    except OSError as e:
+        issues.append(_issue("error", "unreadable", f"cannot open file: {e.strerror or e}"))
+        return rec
+
+    with w:
+        ch = w.getnchannels()
+        width = w.getsampwidth()
+        rate = w.getframerate()
+        header_frames = w.getnframes()
+        rec.update(format="PCM", sample_rate=rate, bits=width * 8, channels=ch)
+        if width not in (1, 2, 3, 4):
+            issues.append(_issue("error", "unsupported-bit-depth",
+                                 f"{width * 8}-bit PCM is not supported (8/16/24/32 only)"))
+            return rec
+        if rate <= 0:
+            issues.append(_issue("error", "corrupt", f"invalid sample rate {rate}"))
+            return rec
+
+        peaks = [0] * ch
+        sumsq = [0] * ch
+        frames = 0
+        full = None
+        try:
+            while True:
+                raw = w.readframes(CHUNK_FRAMES)
+                if not raw:
+                    break
+                usable = len(raw) - len(raw) % (width * ch)
+                if usable <= 0:
+                    break
+                a, full = decode(raw[:usable], width)
+                frames += usable // (width * ch)
+                for c in range(ch):
+                    col = a[c::ch] if ch > 1 else a
+                    hi = max(col)
+                    lo = min(col)
+                    pk = hi if hi > -lo else -lo
+                    if pk > peaks[c]:
+                        peaks[c] = pk
+                    sumsq[c] += math.sumprod(col, col)
+        except (wave.Error, EOFError, struct.error, OSError) as e:
+            issues.append(_issue("error", "corrupt", f"read failed after {frames} frames: {e}"))
+
+    rec["readable"] = True
+    rec["frames"] = frames
+    rec["duration_s"] = round(frames / rate, 6)
+    if frames < header_frames:
+        issues.append(_issue("error", "truncated",
+                             f"header declares {header_frames} frames, file holds {frames}"))
+    if frames == 0:
+        issues.append(_issue("error", "no-audio", "data chunk holds no audio frames"))
+        rec["silent"] = True
+        rec["status"] = "error"
+        return rec
+
+    full = full or float(1 << (width * 8 - 1))
+    peak = max(peaks)
+    peak_db = dbfs(peak / full)
+    rms_db = dbfs(math.sqrt(sum(sumsq) / (frames * ch)) / full)
+    rec["peak_dbfs"] = r2(peak_db)
+    rec["rms_dbfs"] = r2(rms_db)
+    rec["channel_peak_dbfs"] = [r2(dbfs(p / full)) for p in peaks]
+    if peak == 0:
+        rec["silent"] = True
+        issues.append(_issue("warning", "silent", "stem is completely silent (digital zero)"))
+    else:
+        dead = [str(c + 1) for c, p in enumerate(peaks) if p == 0]
+        if dead:
+            issues.append(_issue("warning", "silent-channel",
+                                 f"channel {', '.join(dead)} of {ch} is completely silent"))
+    if peak_db is not None and peak_db >= CLIP_DBFS:
+        rec["clipping"] = True
+        issues.append(_issue("error", "clipping",
+                             f"peak {peak_db:.2f} dBFS is at or above {CLIP_DBFS} dBFS (clipping)"))
+    rec["status"] = _status(issues)
+    return rec
+
+
+def _status(issues):
+    sev = {i["severity"] for i in issues}
+    return "error" if "error" in sev else ("warning" if "warning" in sev else "ok")
+
+
+def collect(paths):
+    """-> (wav_files, ignored, missing). Directories are scanned one level deep, sorted."""
+    files, ignored, missing = [], [], []
+    seen = set()
+
+    def add(p):
+        key = os.path.realpath(p)
+        if key not in seen:
+            seen.add(key)
+            files.append(p)
+
+    for p in paths:
+        if os.path.isdir(p):
+            try:
+                names = sorted(os.listdir(p))
+            except OSError as e:
+                missing.append((p, e.strerror or str(e)))
+                continue
+            for name in names:
+                full = os.path.join(p, name)
+                if not os.path.isfile(full):
+                    continue
+                if name.lower().endswith(WAV_EXTS) and not name.startswith("."):
+                    add(full)
+                else:
+                    ignored.append(full)
+        elif os.path.isfile(p):
+            add(p)
+        elif os.path.exists(p):
+            missing.append((p, "not a regular file or directory"))
+        else:
+            missing.append((p, "no such file or directory"))
+    return files, ignored, missing
+
+
+def check_delivery(stems, opts):
+    """Cross-stem checks -> list of delivery level issues (each names its files)."""
+    out = []
+    good = [s for s in stems if s["readable"] and s["frames"]]
+
+    def spread(key):
+        groups = {}
+        for s in good:
+            groups.setdefault(s[key], []).append(s["file"])
+        return groups
+
+    rates = spread("sample_rate")
+    if len(rates) > 1:
+        detail = "; ".join(f"{r} Hz: {', '.join(f)}" for r, f in sorted(rates.items()))
+        out.append(dict(_issue("error", "sample-rate-mismatch",
+                               f"stems use {len(rates)} sample rates ({detail})"),
+                        files=sorted(f for fs in rates.values() for f in fs)))
+    bits = spread("bits")
+    if len(bits) > 1:
+        detail = "; ".join(f"{b}-bit: {', '.join(f)}" for b, f in sorted(bits.items()))
+        out.append(dict(_issue("warning", "bit-depth-mismatch", f"mixed bit depths ({detail})"),
+                        files=sorted(f for fs in bits.values() for f in fs)))
+    chans = spread("channels")
+    if len(chans) > 1:
+        detail = "; ".join(f"{c} ch: {', '.join(f)}" for c, f in sorted(chans.items()))
+        out.append(dict(_issue("warning", "channel-count-mismatch", f"mixed channel counts ({detail})"),
+                        files=sorted(f for fs in chans.values() for f in fs)))
+
+    for key, want, unit in (("sample_rate", opts.get("rate"), " Hz"),
+                            ("bits", opts.get("bits"), "-bit"),
+                            ("channels", opts.get("channels"), " ch")):
+        if want is None:
+            continue
+        off = [s for s in good if s[key] != want]
+        if off:
+            detail = ", ".join(f"{s['file']} ({s[key]}{unit})" for s in off)
+            out.append(dict(_issue("error", f"spec-{key.replace('_', '-')}",
+                                   f"delivery spec requires {want}{unit}: {detail}"),
+                            files=[s["file"] for s in off]))
+
+    if len(good) > 1:
+        tol_ms = opts.get("tolerance_ms") or 0.0
+        if len(rates) == 1:
+            rate = next(iter(rates))
+            tol = int(math.floor(tol_ms * rate / 1000.0 + 1e-9))
+            longest = max(s["frames"] for s in good)
+            short = [s for s in good if longest - s["frames"] > tol]
+            if short:
+                detail = ", ".join(f"{s['file']} ({s['frames']} frames, {longest - s['frames']} short)"
+                                   for s in short)
+                out.append(dict(_issue("error", "length-mismatch",
+                                       f"stem lengths differ (longest {longest} frames, tolerance {tol}): {detail}"),
+                                files=[s["file"] for s in short]))
+        else:
+            longest = max(s["frames"] / s["sample_rate"] for s in good)
+            short = [s for s in good
+                     if (longest - s["frames"] / s["sample_rate"]) * 1000.0 > tol_ms + 1e-6]
+            if short:
+                detail = ", ".join(f"{s['file']} ({s['frames'] / s['sample_rate']:.6f} s)" for s in short)
+                out.append(dict(_issue("error", "length-mismatch",
+                                       f"stem durations differ (longest {longest:.6f} s): {detail}"),
+                                files=[s["file"] for s in short]))
+    return out
+
+
+def build_manifest(opts, home=None):
+    files, ignored, missing = collect(opts["paths"])
+    stems = [analyze_stem(p, home) for p in files]
+    issues = []
+    for p, why in missing:
+        issues.append(dict(_issue("error", "missing-path", f"{tilde(p, home)}: {why}"), files=[]))
+    if not files:
+        issues.append(dict(_issue("error", "no-stems", "no WAV files found"), files=[]))
+    issues.extend(check_delivery(stems, opts))
+
+    good = [s for s in stems if s["readable"] and s["frames"]]
+    rates = sorted({s["sample_rate"] for s in good})
+    errors = sum(1 for i in issues if i["severity"] == "error") + sum(
+        1 for s in stems for i in s["issues"] if i["severity"] == "error")
+    warnings = sum(1 for i in issues if i["severity"] == "warning") + sum(
+        1 for s in stems for i in s["issues"] if i["severity"] == "warning")
+    longest = max((s["frames"] for s in good), default=None)
+    return {
+        "schema": SCHEMA,
+        "tool": PROG,
+        "read_only": True,
+        "inputs": [tilde(p, home) for p in opts["paths"]],
+        "thresholds": {"clip_dbfs": CLIP_DBFS, "length_tolerance_ms": opts.get("tolerance_ms") or 0.0},
+        "spec": {"sample_rate": opts.get("rate"), "bits": opts.get("bits"),
+                 "channels": opts.get("channels")},
+        "summary": {
+            "stems": len(stems),
+            "readable": len(good),
+            "sample_rate": rates[0] if len(rates) == 1 else None,
+            "sample_rates": rates,
+            "bit_depths": sorted({s["bits"] for s in good}),
+            "channel_counts": sorted({s["channels"] for s in good}),
+            "frames": longest if len(rates) == 1 else None,
+            "duration_s": max((s["duration_s"] for s in good), default=None),
+            "clipping": sorted(s["file"] for s in stems if s["clipping"]),
+            "silent": sorted(s["file"] for s in stems if s["readable"] and s["silent"]),
+            "errors": errors,
+            "warnings": warnings,
+            "deliverable": errors == 0,
+        },
+        "stems": stems,
+        "issues": issues,
+        "ignored": [tilde(p, home) for p in ignored],
+    }
+
+
+def _fmt_db(val):
+    return "-inf" if val is None else f"{val:.2f}"
+
+
+def render_human(m):
+    s = m["summary"]
+    lines = [f"{PROG}: {s['stems']} stem(s), read-only scan of {', '.join(m['inputs'])}"]
+    if s["sample_rate"]:
+        lines.append(f"  sample rate {s['sample_rate']} Hz, longest {s['frames']} frames "
+                     f"({s['duration_s']:.3f} s)")
+    lines.append("")
+    if m["stems"]:
+        lines.append(f"  {'status':7} {'rate':>6} {'bits':>4} {'ch':>2} {'seconds':>10} "
+                     f"{'peak dBFS':>9} {'RMS dBFS':>9}  file")
+    for st in m["stems"]:
+        if st["readable"]:
+            lines.append(f"  {st['status']:7} {st['sample_rate']:>6} {st['bits']:>4} {st['channels']:>2} "
+                         f"{st['duration_s']:>10.3f} {_fmt_db(st['peak_dbfs']):>9} "
+                         f"{_fmt_db(st['rms_dbfs']):>9}  {st['file']}")
+        else:
+            lines.append(f"  {st['status']:7} {'-':>6} {'-':>4} {'-':>2} {'-':>10} {'-':>9} {'-':>9}  {st['file']}")
+        for i in st["issues"]:
+            lines.append(f"          {i['severity'].upper()}: {i['message']}")
+    if m["issues"]:
+        lines.append("")
+        lines.append("  delivery:")
+        for i in m["issues"]:
+            lines.append(f"    {i['severity'].upper()}: {i['message']}")
+    if m["ignored"]:
+        lines.append("")
+        lines.append(f"  ignored {len(m['ignored'])} non-WAV file(s)")
+    lines.append("")
+    verdict = "DELIVERABLE" if s["deliverable"] else "NOT DELIVERABLE"
+    lines.append(f"{verdict}: {s['errors']} error(s), {s['warnings']} warning(s). "
+                 "No file was modified, no audio was played.")
+    return "\n".join(lines)
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    try:
+        opts = parse_args(argv)
+    except UsageError as e:
+        if "--json" in argv:
+            print(json.dumps({"schema": SCHEMA, "tool": PROG, "error": str(e), "usage_error": True},
+                             allow_nan=False))
+        else:
+            print(f"{PROG}: {e}", file=sys.stderr)
+            print(USAGE, file=sys.stderr, end="")
+        return 2
+    if opts["help"]:
+        print(USAGE, end="")
+        return 0
+    manifest = build_manifest(opts)
+    if opts["json"]:
+        print(json.dumps(manifest, indent=2, allow_nan=False))
+    else:
+        print(render_human(manifest))
+    return 0 if manifest["summary"]["deliverable"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
