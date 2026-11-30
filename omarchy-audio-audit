@@ -43,10 +43,13 @@ def opt(name, default=None):
     return ARGS[ARGS.index(name) + 1] if name in ARGS and ARGS.index(name) + 1 < len(ARGS) else default
 
 # Every flag main() reads. Checked before anything runs; parsing itself stays in main() (opt / `in ARGS`).
-FLAGS = ["--quick", "--no-root", "--first-run", "--no-disk"]
+FLAGS = ["--quick", "--no-root", "--first-run", "--no-disk", "--json"]
 VALUE_FLAGS = ["--loads", "--sizes", "--daw", "--sudo", "--label", "--disk-path", "--root-helper", "--rtla", "--user"]
-USAGE = """usage: omarchy-audio-audit [options]   (no options: full run, ~12 min, one sudo approval)
+USAGE = """usage: omarchy-audio-audit [status|report [ID]] [options]   (no options: full run, ~12 min, one sudo approval)
   -h, --help          print this and exit (no run)
+  status              read-only status of saved audits and environment (no audio, no sudo)
+  report [ID]         read-only summary of the latest (or named) saved audit (no audio, no sudo)
+  --json              machine-readable JSON output (bare --json runs status --json)
   --quick             short probes (~4 min), for a smoke test
   --no-root           skip the root latency probes (no sudo)
   --loads LIST        load conditions to run, comma separated: idle,stress (default both)
@@ -65,20 +68,47 @@ USAGE = """usage: omarchy-audio-audit [options]   (no options: full run, ~12 min
 
 def check_args(argv):
     """(None, None) when argv is fine, ("help", tok) for -h/--help anywhere (also where a value would go: help never
-    starts a run), else ("bad", tok) for the first token that is not a known flag or a flag's value. Any other token
-    right after a value flag is its value (also when it looks like a flag): that is how opt() reads it."""
+    starts a run), else ("bad", tok) for the first token that is not a known flag or a flag's value."""
     for a in argv:
         if a in ("-h", "--help"):
             return "help", a
-    for i, a in enumerate(argv):
-        if not (a in FLAGS or a in VALUE_FLAGS or i > 0 and argv[i - 1] in VALUE_FLAGS):
+    rest = [a for a in argv if a != "--json"]
+    if rest and rest[0] in ("status", "--status"):
+        if len(rest) > 1:
+            return "bad", rest[1]
+        return None, None
+    if rest and rest[0] in ("report", "--report"):
+        if len(rest) > 2:
+            return "bad", rest[2]
+        if len(rest) == 2:
+            rid = rest[1]
+            if rid.startswith("-") or "/" in rid or rid in (".", ".."):
+                return "bad", rid
+        return None, None
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a in FLAGS:
+            i += 1
+        elif a in VALUE_FLAGS:
+            if i + 1 >= len(argv):
+                return "bad", f"{a} (missing value)"
+            val = argv[i + 1]
+            if a == "--sudo" and val not in ("prompt", "ntfy", "keyring"):
+                return "bad", f"--sudo {val} (expected prompt, ntfy, or keyring)"
+            i += 2
+        else:
             return "bad", a
-        if i > 0 and argv[i - 1] == "--sudo" and a not in ("prompt", "ntfy", "keyring"):
-            return "bad", f"--sudo {a} (expected prompt, ntfy, or keyring)"
     return None, None
 
 RME_ON = False  # set in main() from modules/rme-adi2/detect
-STATE = os.path.expanduser("~/.local/state/omarchy-studio/audit")
+HOME = os.path.expanduser("~")
+STATE_HOME = os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local", "state")
+STATE = os.path.join(STATE_HOME, "omarchy-studio", "audit")
+
+
+def short(path):
+    return path.replace(HOME, "~") if path else ""
 STRESS = ["stress-ng", "--cpu", "0", "--cpu-load", "70", "--vm", "2", "--vm-bytes", "512M"]
 STRESS_LABEL = "synthetic: stress-ng --cpu <all> --cpu-load 70 --vm 2 --vm-bytes 512M (about load average 22 on 32 threads, close to typical agent load; NOT real agent load)"
 
@@ -731,18 +761,148 @@ def start_root_helper(outdir, rtla, mode, emit):
     return helper, None
 
 
+def _list_audit_runs():
+    runs = []
+    if not os.path.isdir(STATE):
+        return runs
+    for entry in sorted(os.listdir(STATE)):
+        d = os.path.join(STATE, entry)
+        aj = os.path.join(d, "audit.json")
+        if not os.path.isdir(d) or not os.path.isfile(aj):
+            continue
+        rec = {"id": entry, "has_report_html": os.path.isfile(os.path.join(d, "report.html")),
+               "took_min": None, "loads": []}
+        try:
+            with open(aj) as fh:
+                j = json.load(fh)
+            rec["took_min"] = j.get("took_min")
+            rec["loads"] = sorted((j.get("phases") or {}).keys())
+        except (OSError, json.JSONDecodeError):
+            rec["parse_error"] = True
+        runs.append(rec)
+    return runs
+
+
+def cmd_status(as_json=False):
+    rme = rme_present()
+    runs = _list_audit_runs()
+    dated = [r["id"] for r in runs if r["id"] != "first-run"]
+    latest_id = dated[-1] if dated else (runs[-1]["id"] if runs else None)
+    payload = {
+        "command": "omarchy-audio-audit",
+        "mode": "status",
+        "state_dir": short(STATE),
+        "rme_module": "on" if rme else "off",
+        "first_run_exists": any(r["id"] == "first-run" for r in runs),
+        "run_count": len(runs),
+        "latest_id": latest_id,
+        "runs": runs,
+        "tools": {t: bool(shutil.which(t)) for t in ("cyclictest", "rtla", "turbostat", "stress-ng", "pw-top")},
+    }
+    if as_json:
+        print(json.dumps(payload, indent=1))
+        return 0
+    print(f"omarchy-audio-audit: rme_module={payload['rme_module']}, runs={len(runs)}, "
+          f"latest={latest_id or 'none'}, state={payload['state_dir']}")
+    for r in runs:
+        print(f"  {r['id']:28} loads={','.join(r['loads']) or '-'}  took={r['took_min']}m  html={'yes' if r['has_report_html'] else 'no'}")
+    return 0
+
+
+def cmd_report(run_id=None, as_json=False):
+    rme = rme_present()
+    runs = _list_audit_runs()
+    if run_id is None:
+        dated = [r["id"] for r in runs if r["id"] != "first-run"]
+        target = dated[-1] if dated else (runs[-1]["id"] if runs else None)
+        if target is None:
+            if as_json:
+                print(json.dumps({
+                    "command": "omarchy-audio-audit",
+                    "mode": "report",
+                    "found": False,
+                    "id": None,
+                    "state_dir": short(STATE),
+                    "rme_module": "on" if rme else "off",
+                    "report": None,
+                }, indent=1))
+            else:
+                print(f"no saved audits in {short(STATE)}")
+            return 0
+        run_id = target
+    aj = os.path.join(STATE, run_id, "audit.json")
+    if not os.path.isfile(aj):
+        if as_json:
+            print(json.dumps({
+                "command": "omarchy-audio-audit",
+                "mode": "report",
+                "found": False,
+                "id": run_id,
+                "state_dir": short(STATE),
+                "rme_module": "on" if rme else "off",
+                "error": "audit not found",
+                "report": None,
+            }, indent=1))
+        else:
+            print(f"omarchy-audio-audit: audit not found: {run_id}", file=sys.stderr)
+        return 1
+    try:
+        with open(aj) as fh:
+            rep = json.load(fh)
+    except (OSError, json.JSONDecodeError) as e:
+        if as_json:
+            print(json.dumps({
+                "command": "omarchy-audio-audit",
+                "mode": "report",
+                "found": False,
+                "id": run_id,
+                "state_dir": short(STATE),
+                "rme_module": "on" if rme else "off",
+                "error": str(e),
+                "report": None,
+            }, indent=1))
+        else:
+            print(f"omarchy-audio-audit: failed to read {short(aj)}: {e}", file=sys.stderr)
+        return 1
+    if as_json:
+        print(json.dumps({
+            "command": "omarchy-audio-audit",
+            "mode": "report",
+            "found": True,
+            "id": run_id,
+            "state_dir": short(STATE),
+            "rme_module": "on" if rme else "off",
+            "report": rep,
+        }, indent=1, default=str))
+        return 0
+    print(f"audio audit report: {run_id} (took {rep.get('took_min')} min)")
+    for name, seed in ((rep.get("watch_seed") or {}).get("per_load") or {}).items():
+        print(f"  [{name}] smallest_clean_quantum={seed.get('smallest_clean_quantum')}  sched_worst_us={seed.get('sched_worst_us')}")
+    for n in rep.get("notes") or []:
+        print(f"  note: {n}")
+    return 0
+
+
 def main():
     kind, tok = check_args(ARGS)
     if kind == "help":
         sys.stdout.write(USAGE); sys.exit(0)
     if kind == "bad":
         sys.stderr.write(f"omarchy-audio-audit: unknown argument: {tok}\n" + USAGE); sys.exit(2)
+    as_json = "--json" in ARGS
+    rest = [a for a in ARGS if a != "--json"]
+    if as_json and not rest:
+        sys.exit(cmd_status(as_json=True))
+    if rest and rest[0] in ("status", "--status"):
+        sys.exit(cmd_status(as_json=as_json))
+    if rest and rest[0] in ("report", "--report"):
+        sys.exit(cmd_report(rest[1] if len(rest) == 2 else None, as_json=as_json))
     if "--root-helper" in ARGS:
         return root_helper(opt("--root-helper"), opt("--rtla"), opt("--user"))
     t0 = time.time()
     global RME_ON
     RME_ON = rme_present()
-    if not RME_ON: print(RME_OFF, flush=True)
+    if not RME_ON: print(RME_OFF, file=sys.stderr if as_json else sys.stdout, flush=True)
     quick = "--quick" in ARGS
     ct_s, tl_s, hold_s = (15, 10, 10) if quick else (40, 30, 30)
     loads = (opt("--loads") or "idle,stress").split(",")
@@ -751,10 +911,12 @@ def main():
     rid = time.strftime("%Y%m%d-%H%M") + (f"-{label}" if label else "")
     outdir = os.path.join(STATE, "first-run" if "--first-run" in ARGS else rid)
     if "--first-run" in ARGS and os.path.exists(os.path.join(outdir, "audit.json")):
+        if as_json:
+            sys.exit(cmd_report("first-run", as_json=True))
         print(f"first-run audit already exists: {outdir}"); return
     os.makedirs(os.path.join(outdir, "raw"), exist_ok=True)
     notes = []
-    def emit(m): print(m, flush=True)
+    def emit(m): print(m, file=sys.stderr if as_json else sys.stdout, flush=True)
 
     dump = pw_dump()
     chain = interface_chain(dump)
@@ -916,6 +1078,8 @@ def main():
     render(rep, f"{outdir}/report.html")
     emit(f"done in {rep['took_min']} min: {outdir}/report.html")
     for n in notes: emit("  note: " + n)
+    if as_json:
+        print(json.dumps({"command": "omarchy-audio-audit", "mode": "run", **rep}, indent=1, default=str))
 
 
 if __name__ == "__main__":

@@ -238,7 +238,7 @@ def audit(dump=None, fix=False, rme=None):
     rme_skipped = False
 
     def find(sev, check, msg, fix_="", where=""):
-        findings.append({"severity": sev, "hop": "routing" if check == "live" else "config", "check": check, "message": msg, "fix": fix_, "file": where})
+        findings.append({"severity": sev, "hop": "routing" if check == "live" else "config", "check": check, "message": msg, "fix": fix_, "file": short(where) if where else ""})
 
     files = conf_files()
     for _, f in files:
@@ -368,11 +368,22 @@ def main():
             print(f"config-audit: unknown argument: {a}", file=sys.stderr)
             print(USAGE, end="", file=sys.stderr)
             sys.exit(2)
-    findings, files = audit(fix="--fix" in args)
+    rme = rme_present()
+    findings, files = audit(fix="--fix" in args, rme=rme)
     order = {"BREAK": 0, "WARN": 1, "INFO": 2, "OK": 3}
     findings.sort(key=lambda f: order[f["severity"]])
     if "--json" in args:
-        print(json.dumps({"files": files, "findings": findings}, indent=1)); return
+        counts = {sev.lower(): sum(1 for f in findings if f["severity"] == sev)
+                  for sev in ("BREAK", "WARN", "INFO", "OK")}
+        print(json.dumps({
+            "command": "config-audit",
+            "ok": counts["break"] == 0,
+            "rme_module": "on" if rme else "off",
+            "summary": {"files": len(files), **counts},
+            "files": files,
+            "findings": findings,
+        }, indent=1))
+        return
     print(f"config audit: {len(files)} drop-ins read")
     for f in files:
         print(f"  {f}")
