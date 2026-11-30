@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "omarchy.studio",
+  "name": "Omarchy Studio",
+  "version": "0.1.0",
+  "author": "Omarchy Studio",
+  "description": "Live PipeWire graph telemetry, Session Mode toggle, and Paused Background Apps controls",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Omarchy Studio",
+    "description": "Live PipeWire graph telemetry, Session Mode toggle, and Paused Background Apps controls",
+    "category": "Audio",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

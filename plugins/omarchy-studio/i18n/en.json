@@ -1,0 +1,42 @@
+{
+  "title": "Omarchy Studio",
+  "value.none": "-",
+  "bar.off": "Off",
+  "bar.stale": "Stale",
+  "bar.latencyMs": "%1 ms",
+  "tooltip.summary": "Omarchy Studio (%1) | Latency: %2 | Xruns: %3 | Paused: %4",
+  "action.refresh": "Refresh telemetry",
+  "session.title": "Session Mode",
+  "session.state.on": "Active",
+  "session.state.onPreset": "Active (%1)",
+  "session.state.off": "Off",
+  "session.state.stale": "Stale",
+  "session.state.unavailable": "Unavailable",
+  "section.graph": "PipeWire Graph",
+  "metric.quantum": "Quantum",
+  "metric.quantumValue": "%1 samples",
+  "metric.rate": "Sample Rate",
+  "metric.rateKhz": "%1 kHz",
+  "metric.latency": "Latency",
+  "metric.latencyMs": "%1 ms",
+  "metric.dspLoad": "DSP Load",
+  "metric.dspLoadPct": "%1%",
+  "metric.xruns": "Xruns",
+  "section.paused": "Paused Background Apps",
+  "paused.count": {
+    "one": "%1 paused",
+    "other": "%1 paused"
+  },
+  "paused.empty": "No paused background apps",
+  "action.unpause": "Unpause",
+  "action.whitelistAdd": "Whitelist (Never Pause)",
+  "section.whitelisted": "Whitelisted (Never Pause)",
+  "whitelisted.count": {
+    "one": "%1 app",
+    "other": "%1 apps"
+  },
+  "whitelisted.empty": "No whitelisted apps",
+  "action.whitelistRemove": "Remove",
+  "error.actionFailed": "Command failed (exit %1)",
+  "error.invalidItem": "Invalid item identifier"
+}
