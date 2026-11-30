@@ -1,9 +1,11 @@
 # Example run: the no-audio tier on this branch
 
 A recorded run of the no-audio block in `SKILL.md`, so a reader (and the reviewer) can see what a
-passing run looks like and that every step really ran. Recorded on `b32-audio-doctor-add-23-first-run-and-in` (the branch
-that added `omarchy-studio first-run --no-audio --json` (5h) and `omarchy-studio install --install-deps --dry-run --json` (5i)
-to the no-audio tier while keeping the interpreter resolution and G37 safety intact), from its worktree root,
+passing run looks like and that every step really ran. Recorded on `b49-update-audio-doctor-claude-skills-ve` (the branch
+that added `audit/omarchy-studio-session`, `audit/omarchy-studio-rates`, `audit/plugin-compat-db`,
+`audit/omarchy-studio-freeze`, the `omarchy-studio` `session`/`rates`/`plugins` subcommands, and
+`plugins/omarchy-studio/manifest.json` validation to the no-audio tier while keeping the interpreter
+resolution and G37 safety intact), from its worktree root,
 with the block extracted unedited from `SKILL.md` exactly as its "The block" section says:
 
 ```bash
@@ -15,10 +17,10 @@ else systemd-run --user --scope -q -p TasksMax=2000 timeout 600 bash "$F" >run.t
 ```
 
 Before the runs the extract was checked with `head -3` (begin marker and recursion guard) and the
-self-reference grep (no hits), and the extracted file (92 lines) was checked top to bottom:
+self-reference grep (no hits), and the extracted file (120 lines) was checked top to bottom:
 nothing in it reads `SKILL.md` or starts itself. A fresh extract from the committed `SKILL.md` is
 byte-identical to the file that ran. It ran under the 2000 task cap and the 10 minute timeout and printed `block exit 0`;
-a second run (same command) gave the same 38 PASS lines (summaries identical) and `block exit 0`.
+a second run (same command) gave the same 59 PASS lines (summaries identical) and `block exit 0`.
 The output below is the second run.
 
 ## Why the interpreters are resolved first
@@ -43,24 +45,33 @@ step 3 prints is written as `<checkout>`.
 
 ## Block output
 
-Expected non-zero exits: 6a `detect` exits 1 (stub lsusb: device absent); 4e, 4i, 4n, 4p, 4r, 4u and
-4w exit 2 (unknown flag). `config-audit` and `audio-doctor --audit` (4f, 4j) may exit 1 on a BREAK in
-the live config; here they exited 0. The JSON steps (4g, 4k, 5a to 5i) print `command exit N` first:
-that is the tool's own exit code, which the step reports. Step 5 prints only the command name and the
-key count of each JSON object, never its values.
+Expected non-zero exits: 6a `detect` exits 1 (stub lsusb: device absent); 4e, 4i, 4n, 4p, 4r, 4u,
+4w, 4y, 4aa, 4ac and 4ae exit 2 (unknown flag). `config-audit` and `audio-doctor --audit` (4f, 4j)
+may exit 1 on a BREAK in the live config; here they exited 0. The JSON steps (4g, 4k, 5a to 5q)
+print `command exit N` first: that is the tool's own exit code, which the step reports. Step 5 prints
+only the command or tool name and the key count of each JSON object, never its values.
 
 ```text
 
-== 1a bash -n (10 shell files): bash -c r=0; for f; do bash -n "$f" || r=1; done; exit $r _ audit/studio-keepalive install.sh modules/rme-adi2/bin/studio-keepalive modules/rme-adi2/detect modules/rme-adi2/disable modules/rme-adi2/enable modules/rme-adi2/status modules/rme-adi2/test-roundtrip.sh tests/install-roundtrip.sh uninstall.sh
+== 1a bash -n (11 shell files): bash -c r=0; for f; do bash -n "$f" || r=1; done; exit $r _ audit/studio-keepalive install.sh modules/rme-adi2/bin/studio-keepalive modules/rme-adi2/detect modules/rme-adi2/disable modules/rme-adi2/enable modules/rme-adi2/status modules/rme-adi2/test-roundtrip.sh tests/docker-clean-install.sh tests/install-roundtrip.sh uninstall.sh
    | 
    exit 0
 
-== 1b python ast.parse (12 files): python3 -I -c import ast,sys
-for f in sys.argv[1:]: ast.parse(open(f).read(), f) audio-doctor audit/footprint audit/pw-err-watch config-audit omarchy-audio-audit omarchy-audio-watch omarchy-studio tests/test_audio_doctor_hardening.py tests/test_cli_safety.py tests/test_json_output.py tests/test_omarchy_studio.py whatis
+== 1b python ast.parse (23 files): python3 -I -c import ast,sys
+for f in sys.argv[1:]: ast.parse(open(f).read(), f) audio-doctor audit/footprint audit/omarchy-studio-freeze audit/omarchy-studio-rates audit/omarchy-studio-session audit/plugin-compat-db audit/plugin-inventory audit/pw-err-watch config-audit omarchy-audio-audit omarchy-audio-watch omarchy-studio tests/test_audio_doctor_hardening.py tests/test_cli_safety.py tests/test_graph_telemetry.py tests/test_json_output.py tests/test_omarchy_studio.py tests/test_plugin_compat_db.py tests/test_plugin_inventory.py tests/test_session_backend.py tests/test_studio_freeze.py tests/test_studio_rates.py whatis
    | 
    exit 0
 
-== 2 shellcheck -S error: shellcheck -S error -e SC1087 audit/studio-keepalive install.sh modules/rme-adi2/bin/studio-keepalive modules/rme-adi2/detect modules/rme-adi2/disable modules/rme-adi2/enable modules/rme-adi2/status modules/rme-adi2/test-roundtrip.sh tests/install-roundtrip.sh uninstall.sh
+== 1c plugins/omarchy-studio/manifest.json: python3 -I -c import json,os,sys
+p=sys.argv[1]; d=json.load(open(p)); req=("schemaVersion","id","name","version","kinds","entryPoints")
+miss=[k for k in req if k not in d]; assert not miss and isinstance(d["entryPoints"], dict), f"bad manifest: {miss}"
+base=os.path.dirname(p)
+for k,v in d["entryPoints"].items(): assert os.path.isfile(os.path.join(base, v)), f"missing entryPoint {k}: {v}"
+print("manifest ok:", d["id"], d["version"], len(d), "keys") <worktree>/plugins/omarchy-studio/manifest.json
+   | manifest ok: omarchy.studio 0.1.0 9 keys
+   exit 0
+
+== 2 shellcheck -S error: shellcheck -S error -e SC1087 audit/studio-keepalive install.sh modules/rme-adi2/bin/studio-keepalive modules/rme-adi2/detect modules/rme-adi2/disable modules/rme-adi2/enable modules/rme-adi2/status modules/rme-adi2/test-roundtrip.sh tests/docker-clean-install.sh tests/install-roundtrip.sh uninstall.sh
    | 
    exit 0
 
@@ -223,12 +234,12 @@ for f in sys.argv[1:]: ast.parse(open(f).read(), f) audio-doctor audit/footprint
    exit 2
 
 == 4s tests/test_cli_safety.py: python3 -I <worktree>/tests/test_cli_safety.py
-   | .........
+   | ...........
    | ----------------------------------------------------------------------
-   | Ran 9 tests in 0.925s
+   | Ran 11 tests in 1.692s
    | ...
    | OK
-   | /tmp/ad-watch-rep-34691e4k/report.html
+   | /tmp/ad-watch-rep-3174bp88/report.html
    exit 0
 
 == 4t omarchy-studio --help: <worktree>/omarchy-studio --help
@@ -236,7 +247,7 @@ for f in sys.argv[1:]: ast.parse(open(f).read(), f) audio-doctor audit/footprint
    | 
    | Commands:
    | ...
-   | status, detect, first-run, doctor and update never change audio settings. undo never uses sudo; install
+   | exactly what the delegated tool does (see its --help). undo never uses sudo; install
    | uses it only for the one pacman command of --install-deps without --dry-run.
    exit 0
 
@@ -245,7 +256,7 @@ for f in sys.argv[1:]: ast.parse(open(f).read(), f) audio-doctor audit/footprint
    | usage: omarchy-studio [--json] COMMAND [options]
    | 
    | ...
-   | status, detect, first-run, doctor and update never change audio settings. undo never uses sudo; install
+   | exactly what the delegated tool does (see its --help). undo never uses sudo; install
    | uses it only for the one pacman command of --install-deps without --dry-run.
    exit 2
 
@@ -254,8 +265,8 @@ for f in sys.argv[1:]: ast.parse(open(f).read(), f) audio-doctor audit/footprint
    |   -h, --help          print this usage and exit (no pw-top run)
    |   --once              poll once and exit (same as --count 1)
    | ...
-   |   --interval SECS     seconds between polls (default: 2.0)
-   |   --json              machine-readable JSON output
+   | from the last measured frame, or absent when pw-top shows no measured driver.
+   | The counted report (--count N / --once) also carries the last poll's "driver".
    exit 0
 
 == 4w audit/pw-err-watch --no-such-flag: <worktree>/audit/pw-err-watch --no-such-flag
@@ -263,13 +274,122 @@ for f in sys.argv[1:]: ast.parse(open(f).read(), f) audio-doctor audit/footprint
    | usage: pw-err-watch [options]
    |   -h, --help          print this usage and exit (no pw-top run)
    | ...
-   |   --interval SECS     seconds between polls (default: 2.0)
-   |   --json              machine-readable JSON output
+   | from the last measured frame, or absent when pw-top shows no measured driver.
+   | The counted report (--count N / --once) also carries the last poll's "driver".
    exit 2
+
+== 4x audit/omarchy-studio-session --help: <worktree>/audit/omarchy-studio-session --help
+   | usage: omarchy-studio-session [--json] [--dry-run] <command> [args]
+   | 
+   | Pause opt-in background apps (systemd user units) during a studio session.
+   | ...
+   | Pause is the cgroup freezer (systemctl --user freeze/thaw): nothing is stopped
+   | or killed. Exit codes: 0 ok, 1 a step failed (named on stderr), 2 bad usage.
+   exit 0
+
+== 4y audit/omarchy-studio-session --no-such-flag: <worktree>/audit/omarchy-studio-session --no-such-flag
+   | omarchy-studio-session: unknown option: --no-such-flag
+   | usage: omarchy-studio-session [--json] [--dry-run] <command> [args]
+   | 
+   | ...
+   | Pause is the cgroup freezer (systemctl --user freeze/thaw): nothing is stopped
+   | or killed. Exit codes: 0 ok, 1 a step failed (named on stderr), 2 bad usage.
+   exit 2
+
+== 4z audit/omarchy-studio-rates --help: <worktree>/audit/omarchy-studio-rates --help
+   | usage: omarchy-studio-rates [--json] COMMAND [options]
+   | 
+   | Commands:
+   | ...
+   | 
+   | Exit: 0 ok, 1 error, 2 bad usage (nothing was run).
+   exit 0
+
+== 4aa audit/omarchy-studio-rates --no-such-flag: <worktree>/audit/omarchy-studio-rates --no-such-flag
+   | omarchy-studio-rates: unknown option: --no-such-flag
+   | try 'omarchy-studio-rates --help'
+   exit 2
+
+== 4ab audit/plugin-compat-db --help: <worktree>/audit/plugin-compat-db --help
+   | usage: plugin-compat-db [--json] [--db PATH] COMMAND [options]
+   | 
+   | Local plugin compatibility database and pre-switch grader. Read-only toward the
+   | ...
+   | exit codes: 0 ok, 1 runtime error (bad input file, missing database, I/O),
+   | 2 usage error (unknown flag or command, bad or missing value).
+   exit 0
+
+== 4ac audit/plugin-compat-db --no-such-flag: <worktree>/audit/plugin-compat-db --no-such-flag
+   | plugin-compat-db: unknown option: --no-such-flag
+   | usage: plugin-compat-db [--json] [--db PATH] COMMAND [options]
+   | 
+   | ...
+   | exit codes: 0 ok, 1 runtime error (bad input file, missing database, I/O),
+   | 2 usage error (unknown flag or command, bad or missing value).
+   exit 2
+
+== 4ad audit/omarchy-studio-freeze --help: <worktree>/audit/omarchy-studio-freeze --help
+   | usage: omarchy-studio-freeze [--json] COMMAND [options]
+   | 
+   | Commands:
+   | ...
+   | Exit: 0 ok (drift is reported, not an error), 1 error (pacman unreadable, corrupt
+   | state, no snapshot to compare), 2 bad usage (nothing was run).
+   exit 0
+
+== 4ae audit/omarchy-studio-freeze --no-such-flag: <worktree>/audit/omarchy-studio-freeze --no-such-flag
+   | omarchy-studio-freeze: unknown option: --no-such-flag
+   | try 'omarchy-studio-freeze --help'
+   exit 2
+
+== 4af omarchy-studio session --help: <worktree>/omarchy-studio session --help
+   | usage: omarchy-studio-session [--json] [--dry-run] <command> [args]
+   | 
+   | Pause opt-in background apps (systemd user units) during a studio session.
+   | ...
+   | Pause is the cgroup freezer (systemctl --user freeze/thaw): nothing is stopped
+   | or killed. Exit codes: 0 ok, 1 a step failed (named on stderr), 2 bad usage.
+   exit 0
+
+== 4ag omarchy-studio rates --help: <worktree>/omarchy-studio rates --help
+   | usage: omarchy-studio-rates [--json] COMMAND [options]
+   | 
+   | Commands:
+   | ...
+   | 
+   | Exit: 0 ok, 1 error, 2 bad usage (nothing was run).
+   exit 0
+
+== 4ah omarchy-studio plugins --help: <worktree>/omarchy-studio plugins --help
+   | usage: omarchy-studio [--json] plugins [inventory|compat] [options]
+   | 
+   |   inventory [options]   (the default) audit/plugin-inventory: read only scan of LV2, CLAP, VST3 and VST2
+   | ...
+   | Every word after inventory or compat goes to the tool unchanged. Options right after 'plugins' (anything
+   | starting with '-') go to inventory. Neither tool launches Wine, loads a plugin or plays audio.
+   exit 0
+
+== 4ai omarchy-studio plugins inventory --help: <worktree>/omarchy-studio plugins inventory --help
+   | usage: plugin-inventory [options]
+   |   -h, --help                print this usage and exit (read-only, no scan)
+   |   --json                    strict RFC 8259 JSON output
+   | ...
+   |   PLUGIN_INVENTORY_VST2_DIRS
+   |   PLUGIN_INVENTORY_YABRIDGECTL
+   exit 0
+
+== 4aj omarchy-studio plugins compat --help: <worktree>/omarchy-studio plugins compat --help
+   | usage: plugin-compat-db [--json] [--db PATH] COMMAND [options]
+   | 
+   | Local plugin compatibility database and pre-switch grader. Read-only toward the
+   | ...
+   | exit codes: 0 ok, 1 runtime error (bad input file, missing database, I/O),
+   | 2 usage error (unknown flag or command, bad or missing value).
+   exit 0
 
 == 5a omarchy-studio status --json: bash -c want=$1; shift; o=$("$@"); r=$?; echo "command exit $r"; printf "%s\n" "$o" | python3 -I -c "import json,sys; d=json.load(sys.stdin); assert isinstance(d, dict) and d.get(\"command\") == sys.argv[1], \"command is not \" + sys.argv[1]; print(\"JSON object, command\", d[\"command\"] + \",\", len(d), \"keys\")" "$want" || { echo "not the expected JSON"; exit 3; }; exit $r _ status <worktree>/omarchy-studio status --json
    | command exit 0
-   | JSON object, command status, 4 keys
+   | JSON object, command status, 5 keys
    exit 0
 
 == 5b omarchy-studio detect --json: bash -c want=$1; shift; o=$("$@"); r=$?; echo "command exit $r"; printf "%s\n" "$o" | python3 -I -c "import json,sys; d=json.load(sys.stdin); assert isinstance(d, dict) and d.get(\"command\") == sys.argv[1], \"command is not \" + sys.argv[1]; print(\"JSON object, command\", d[\"command\"] + \",\", len(d), \"keys\")" "$want" || { echo "not the expected JSON"; exit 3; }; exit $r _ detect <worktree>/omarchy-studio detect --json
@@ -312,6 +432,46 @@ for f in sys.argv[1:]: ast.parse(open(f).read(), f) audio-doctor audit/footprint
    | JSON object, command install, 3 keys
    exit 0
 
+== 5j audit/omarchy-studio-session status --json: bash -c want=$1; shift; o=$("$@"); r=$?; echo "command exit $r"; printf "%s\n" "$o" | python3 -I -c "import json,sys; d=json.load(sys.stdin); assert isinstance(d, dict) and d.get(\"command\") == sys.argv[1], \"command is not \" + sys.argv[1]; print(\"JSON object, command\", d[\"command\"] + \",\", len(d), \"keys\")" "$want" || { echo "not the expected JSON"; exit 3; }; exit $r _ status <worktree>/audit/omarchy-studio-session status --json
+   | command exit 0
+   | JSON object, command status, 8 keys
+   exit 0
+
+== 5k audit/omarchy-studio-rates render --json: bash -c want=$1; shift; o=$("$@"); r=$?; echo "command exit $r"; printf "%s\n" "$o" | python3 -I -c "import json,sys; d=json.load(sys.stdin); assert isinstance(d, dict) and d.get(\"command\") == sys.argv[1], \"command is not \" + sys.argv[1]; print(\"JSON object, command\", d[\"command\"] + \",\", len(d), \"keys\")" "$want" || { echo "not the expected JSON"; exit 3; }; exit $r _ render <worktree>/audit/omarchy-studio-rates render --json
+   | command exit 0
+   | JSON object, command render, 10 keys
+   exit 0
+
+== 5l audit/plugin-compat-db grade --json: bash -c want=$1; shift; o=$("$@"); r=$?; echo "command exit $r"; printf "%s\n" "$o" | python3 -I -c "import json,sys; d=json.load(sys.stdin); assert isinstance(d, dict) and d.get(\"command\") == sys.argv[1], \"command is not \" + sys.argv[1]; print(\"JSON object, command\", d[\"command\"] + \",\", len(d), \"keys\")" "$want" || { echo "not the expected JSON"; exit 3; }; exit $r _ grade <worktree>/audit/plugin-compat-db grade --json
+   | command exit 0
+   | JSON object, command grade, 13 keys
+   exit 0
+
+== 5m audit/omarchy-studio-freeze status --json: bash -c want=$1; shift; o=$("$@"); r=$?; echo "command exit $r"; printf "%s\n" "$o" | python3 -I -c "import json,sys; d=json.load(sys.stdin); assert isinstance(d, dict) and d.get(\"command\") == sys.argv[1], \"command is not \" + sys.argv[1]; print(\"JSON object, command\", d[\"command\"] + \",\", len(d), \"keys\")" "$want" || { echo "not the expected JSON"; exit 3; }; exit $r _ status <worktree>/audit/omarchy-studio-freeze status --json
+   | command exit 0
+   | JSON object, command status, 11 keys
+   exit 0
+
+== 5n omarchy-studio session status --json: bash -c want=$1; shift; o=$("$@"); r=$?; echo "command exit $r"; printf "%s\n" "$o" | python3 -I -c "import json,sys; d=json.load(sys.stdin); assert isinstance(d, dict) and d.get(\"command\") == sys.argv[1], \"command is not \" + sys.argv[1]; print(\"JSON object, command\", d[\"command\"] + \",\", len(d), \"keys\")" "$want" || { echo "not the expected JSON"; exit 3; }; exit $r _ status <worktree>/omarchy-studio session status --json
+   | command exit 0
+   | JSON object, command status, 8 keys
+   exit 0
+
+== 5o omarchy-studio rates render --json: bash -c want=$1; shift; o=$("$@"); r=$?; echo "command exit $r"; printf "%s\n" "$o" | python3 -I -c "import json,sys; d=json.load(sys.stdin); assert isinstance(d, dict) and d.get(\"command\") == sys.argv[1], \"command is not \" + sys.argv[1]; print(\"JSON object, command\", d[\"command\"] + \",\", len(d), \"keys\")" "$want" || { echo "not the expected JSON"; exit 3; }; exit $r _ render <worktree>/omarchy-studio rates render --json
+   | command exit 0
+   | JSON object, command render, 10 keys
+   exit 0
+
+== 5p omarchy-studio plugins compat grade --json: bash -c want=$1; shift; o=$("$@"); r=$?; echo "command exit $r"; printf "%s\n" "$o" | python3 -I -c "import json,sys; d=json.load(sys.stdin); assert isinstance(d, dict) and d.get(\"command\") == sys.argv[1], \"command is not \" + sys.argv[1]; print(\"JSON object, command\", d[\"command\"] + \",\", len(d), \"keys\")" "$want" || { echo "not the expected JSON"; exit 3; }; exit $r _ grade <worktree>/omarchy-studio plugins compat grade --json
+   | command exit 0
+   | JSON object, command grade, 13 keys
+   exit 0
+
+== 5q omarchy-studio plugins inventory --no-yabridge --json: bash -c want=$1; shift; o=$("$@"); r=$?; echo "command exit $r"; printf "%s\n" "$o" | python3 -I -c "import json,sys; d=json.load(sys.stdin); assert isinstance(d, dict) and d.get(\"tool\") == sys.argv[1], \"tool is not \" + sys.argv[1]; print(\"JSON object, tool\", d[\"tool\"] + \",\", len(d), \"keys\")" "$want" || { echo "not the expected JSON"; exit 3; }; exit $r _ audit/plugin-inventory <worktree>/omarchy-studio plugins inventory --no-yabridge --lv2-dir <scratch>/empty --clap-dir <scratch>/empty --vst3-dir <scratch>/empty --vst2-dir <scratch>/empty --json
+   | command exit 0
+   | JSON object, tool audit/plugin-inventory, 7 keys
+   exit 0
+
 == 6a rme-adi2/detect (expect 1): <worktree>/modules/rme-adi2/detect
    | 
    exit 1
@@ -323,8 +483,9 @@ for f in sys.argv[1:]: ast.parse(open(f).read(), f) audio-doctor audit/footprint
    exit 0
 
 == summary
-  PASS 1a bash -n (10 shell files) (exit 0)
-  PASS 1b python ast.parse (12 files) (exit 0)
+  PASS 1a bash -n (11 shell files) (exit 0)
+  PASS 1b python ast.parse (23 files) (exit 0)
+  PASS 1c plugins/omarchy-studio/manifest.json (exit 0)
   PASS 2 shellcheck -S error (exit 0)
   PASS 3 tests/install-roundtrip.sh (stub lsusb) (exit 0)
   PASS 4a install.sh --help (exit 0)
@@ -350,6 +511,19 @@ for f in sys.argv[1:]: ast.parse(open(f).read(), f) audio-doctor audit/footprint
   PASS 4u omarchy-studio --no-such-flag (exit 2)
   PASS 4v audit/pw-err-watch --help (exit 0)
   PASS 4w audit/pw-err-watch --no-such-flag (exit 2)
+  PASS 4x audit/omarchy-studio-session --help (exit 0)
+  PASS 4y audit/omarchy-studio-session --no-such-flag (exit 2)
+  PASS 4z audit/omarchy-studio-rates --help (exit 0)
+  PASS 4aa audit/omarchy-studio-rates --no-such-flag (exit 2)
+  PASS 4ab audit/plugin-compat-db --help (exit 0)
+  PASS 4ac audit/plugin-compat-db --no-such-flag (exit 2)
+  PASS 4ad audit/omarchy-studio-freeze --help (exit 0)
+  PASS 4ae audit/omarchy-studio-freeze --no-such-flag (exit 2)
+  PASS 4af omarchy-studio session --help (exit 0)
+  PASS 4ag omarchy-studio rates --help (exit 0)
+  PASS 4ah omarchy-studio plugins --help (exit 0)
+  PASS 4ai omarchy-studio plugins inventory --help (exit 0)
+  PASS 4aj omarchy-studio plugins compat --help (exit 0)
   PASS 5a omarchy-studio status --json (exit 0)
   PASS 5b omarchy-studio detect --json (exit 0)
   PASS 5c omarchy-studio update --json (exit 0)
@@ -359,6 +533,14 @@ for f in sys.argv[1:]: ast.parse(open(f).read(), f) audio-doctor audit/footprint
   PASS 5g whatis --json 1 (one pid) (exit 0)
   PASS 5h omarchy-studio first-run --no-audio --json (exit 0)
   PASS 5i omarchy-studio install --install-deps --dry-run --json (exit 0)
+  PASS 5j audit/omarchy-studio-session status --json (exit 0)
+  PASS 5k audit/omarchy-studio-rates render --json (exit 0)
+  PASS 5l audit/plugin-compat-db grade --json (exit 0)
+  PASS 5m audit/omarchy-studio-freeze status --json (exit 0)
+  PASS 5n omarchy-studio session status --json (exit 0)
+  PASS 5o omarchy-studio rates render --json (exit 0)
+  PASS 5p omarchy-studio plugins compat grade --json (exit 0)
+  PASS 5q omarchy-studio plugins inventory --no-yabridge --json (exit 0)
   PASS 6a rme-adi2/detect (expect 1) (exit 1)
   PASS 7 guard stubs unused (exit 0)
 NO-AUDIO TIER GREEN
@@ -368,8 +550,8 @@ NO-AUDIO TIER GREEN
 
 ## Guard and failure paths
 
-The recursion guard and the step 5 JSON wrapper `JC` from the block (taken from the extracted file),
-checked with stand-in commands:
+The recursion guard and the step 5 JSON wrappers (`JC` and `JT`) from the block (taken from the
+extracted file), checked with stand-in commands:
 
 ```text
 $ JC, want status, command prints {"command":"status"} and exits 5
@@ -394,8 +576,8 @@ exit 2
 ```
 
 A nested run refuses with exit 2. A JSON step reports the command's own exit code (5 here, so the
-step fails); a JSON object that names another command, or output that is not JSON, is exit 3. The
-block exits `"$RC"`: 1 when any step is `FAIL`, 0 only when all pass.
+step fails); a JSON object that names another command or tool, or output that is not JSON, is exit 3.
+The block exits `"$RC"`: 1 when any step is `FAIL`, 0 only when all pass.
 
 ## RME absent: install roundtrip with the stub lsusb
 
@@ -417,8 +599,7 @@ RESULT: PASS (2 cycles)
 
 Run on both committed files after the run output above was pasted in. The private value list (user
 name, home and mount paths, vault name, hostname, tailnet name, keyring tool and account, mail domain,
-git author name, and the like; 22 values) is kept outside the repo, so it appears here as
-`<private-patterns>`.
+git author name, and the like) is kept outside the repo, so it appears here as `<private-patterns>`.
 
 ```text
 $ grep -n -i -F -f <private-patterns> SKILL.md EXAMPLE-RUN.md
