@@ -1162,11 +1162,12 @@ class DelegateStubTests(Scratch):
             self.assertEqual(r.stdout, "", args)
             self.assertIn(f"{tool} not found", r.stderr, args)
             self.assertNotIn("Traceback", r.stderr, args)
-            r = self.run_cli("--json", *args)
-            self.assertEqual(r.returncode, 1, args)
-            d = json.loads(r.stdout)
-            self.assertEqual((d["command"], d["tool"], d["exit"]), (command, tool, 1))
-            self.assertIn("not found", d["error"])
+            for full in (["--json", *args], [*args, "--json"]):   # --json before or after the subcommand
+                r = self.run_cli(*full)
+                self.assertEqual(r.returncode, 1, full)
+                d = json.loads(r.stdout)
+                self.assertEqual((d["command"], d["tool"], d["exit"]), (command, tool, 1), full)
+                self.assertIn("not found", d["error"], full)
         self.assertEqual(tree(self.home), [])
 
     def test_parse_args_hands_the_tail_over_untouched(self):

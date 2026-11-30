@@ -1026,10 +1026,11 @@ def find_tool(tool):
 def delegate(cmd, tool, rest, js, hp):
     """Run the kit tool with the rest of the line; its stdin, stdout, stderr and exit code are ours."""
     path = find_tool(tool)
+    want_json = js or "--json" in rest   # the tool would have answered in JSON, so its stand-in error does too
     if path is None:
         msg = f"{tool} not found: neither {tilde(os.path.join(REPO, 'audit', tool))} nor {tool} on PATH"
-        if js:
-            emit(js, {"command": cmd, "tool": tool, "exit": 1, "error": msg})
+        if want_json:
+            emit(True, {"command": cmd, "tool": tool, "exit": 1, "error": msg})
         print(f"{PROG}: {msg}", file=sys.stderr)
         return 1
     # A --json or --help given before the subcommand is passed on first; every tool takes them anywhere.
@@ -1037,8 +1038,8 @@ def delegate(cmd, tool, rest, js, hp):
     try:
         rc = sp.call([path, *pre, *rest])
     except OSError as e:
-        if js:
-            emit(js, {"command": cmd, "tool": tool, "exit": 1, "error": str(e)})
+        if want_json:
+            emit(True, {"command": cmd, "tool": tool, "exit": 1, "error": str(e)})
         print(f"{PROG}: {tool} could not run: {e}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
