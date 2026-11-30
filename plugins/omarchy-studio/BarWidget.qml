@@ -14,6 +14,10 @@ BarWidget {
   property bool popupOpen: false
   property bool actionBusy: false
   property string lastError: ""
+  property bool _actionInFlight: false
+  property bool _actionExited: false
+  property int _actionExitCode: 0
+  property string _actionStderr: ""
 
   property var graphTelemetry: ({ available: false, quantum: null, rate: null, latencyMs: null, dspLoad: null, governor: "" })
   property var watchTelemetry: ({ available: false, quantum: null, rate: null, latencyMs: null, dspLoad: null, xruns: null, driverName: "" })
@@ -37,31 +41,31 @@ BarWidget {
     var glyph = "󰙽"
     if (root.isVertical) return glyph
     if (root.sessionState === "stale") {
-      return glyph + " " + strings.t("bar.stale")
+      return glyph + " " + translations.t("bar.stale")
     }
     if (root.mergedTelemetry.latencyMs !== null && root.mergedTelemetry.latencyMs !== undefined) {
       var ms = Commons.I18n.formatNumber(Number(root.mergedTelemetry.latencyMs), 1)
-      return glyph + " " + strings.t("bar.latencyMs").arg(ms)
+      return glyph + " " + translations.t("bar.latencyMs").arg(ms)
     }
     if (root.sessionState === "off") {
-      return glyph + " " + strings.t("bar.off")
+      return glyph + " " + translations.t("bar.off")
     }
     return glyph
   }
 
   function barTooltipText() {
     var stateText = root.sessionData.available
-      ? (root.sessionState === "on" ? strings.t("session.state.on")
-        : (root.sessionState === "stale" ? strings.t("session.state.stale") : strings.t("session.state.off")))
-      : strings.t("session.state.unavailable")
+      ? (root.sessionState === "on" ? translations.t("session.state.on")
+        : (root.sessionState === "stale" ? translations.t("session.state.stale") : translations.t("session.state.off")))
+      : translations.t("session.state.unavailable")
     var latencyText = (root.mergedTelemetry.latencyMs !== null && root.mergedTelemetry.latencyMs !== undefined)
-      ? strings.t("bar.latencyMs").arg(Commons.I18n.formatNumber(Number(root.mergedTelemetry.latencyMs), 2))
-      : strings.t("value.none")
+      ? translations.t("bar.latencyMs").arg(Commons.I18n.formatNumber(Number(root.mergedTelemetry.latencyMs), 2))
+      : translations.t("value.none")
     var xrunsText = (root.mergedTelemetry.xruns !== null && root.mergedTelemetry.xruns !== undefined)
       ? Commons.I18n.formatNumber(root.mergedTelemetry.xruns, 0)
-      : strings.t("value.none")
+      : translations.t("value.none")
     var pausedCountText = Commons.I18n.formatNumber(root.sessionData.pausedItems.length, 0)
-    var raw = strings.t("tooltip.summary")
+    var raw = translations.t("tooltip.summary")
       .arg(stateText)
       .arg(latencyText)
       .arg(xrunsText)
@@ -87,12 +91,26 @@ BarWidget {
     refreshSession()
   }
 
+  function _finishActionSpawnFailure() {
+    root._actionInFlight = false
+    root.actionBusy = false
+    root.lastError = translations.t("error.actionSpawnFailed")
+    root.refreshAll()
+  }
+
   function runSessionAction(argv) {
     if (root.actionBusy || actionProc.running) return
     root.lastError = ""
+    root._actionStderr = ""
+    root._actionExited = false
+    root._actionExitCode = 0
+    root._actionInFlight = true
     root.actionBusy = true
     actionProc.command = argv
     actionProc.running = true
+    if (!actionProc.running && root._actionInFlight && !root._actionExited) {
+      root._finishActionSpawnFailure()
+    }
   }
 
   function toggleSession() {
@@ -103,7 +121,7 @@ BarWidget {
   function unpauseItem(itemId) {
     var safeId = StudioModel.validateActionId(itemId)
     if (safeId === "") {
-      root.lastError = strings.t("error.invalidItem")
+      root.lastError = translations.t("error.invalidItem")
       return
     }
     runSessionAction(["omarchy-studio-session", "unpause", safeId])
@@ -112,7 +130,7 @@ BarWidget {
   function whitelistAddItem(itemId) {
     var safeId = StudioModel.validateActionId(itemId)
     if (safeId === "") {
-      root.lastError = strings.t("error.invalidItem")
+      root.lastError = translations.t("error.invalidItem")
       return
     }
     runSessionAction(["omarchy-studio-session", "whitelist", "add", safeId])
@@ -121,7 +139,7 @@ BarWidget {
   function whitelistRemoveItem(itemId) {
     var safeId = StudioModel.validateActionId(itemId)
     if (safeId === "") {
-      root.lastError = strings.t("error.invalidItem")
+      root.lastError = translations.t("error.invalidItem")
       return
     }
     runSessionAction(["omarchy-studio-session", "whitelist", "remove", safeId])
@@ -134,6 +152,7 @@ BarWidget {
   Component.onCompleted: root.refreshAll()
 
   Component.onDestruction: {
+    root._actionInFlight = false
     graphProc.running = false
     watchProc.running = false
     sessionStatusProc.running = false
@@ -141,7 +160,7 @@ BarWidget {
   }
 
   Translations {
-    id: strings
+    id: translations
     directory: Qt.resolvedUrl("i18n")
   }
 
@@ -210,14 +229,28 @@ BarWidget {
     stderr: StdioCollector {
       id: actionErr
       waitForEnd: true
+      onStreamFinished: {
+        var detail = StudioModel.sanitizePlainText(text, 120)
+        root._actionStderr = detail
+        if (root._actionExited && root._actionExitCode !== 0 && detail !== "") {
+          root.lastError = detail
+        }
+      }
+    }
+    onRunningChanged: {
+      if (!running && root._actionInFlight && !root._actionExited) {
+        root._finishActionSpawnFailure()
+      }
     }
     onExited: function(exitCode) {
+      root._actionExited = true
+      root._actionExitCode = exitCode
+      root._actionInFlight = false
       root.actionBusy = false
       if (exitCode !== 0) {
-        var detail = StudioModel.sanitizePlainText(actionErr.text, 120)
-        root.lastError = detail !== ""
-          ? detail
-          : strings.t("error.actionFailed").arg(Commons.I18n.formatNumber(exitCode, 0))
+        root.lastError = root._actionStderr !== ""
+          ? root._actionStderr
+          : translations.t("error.actionFailed").arg(Commons.I18n.formatNumber(exitCode, 0))
       } else {
         root.lastError = ""
       }
@@ -250,7 +283,7 @@ BarWidget {
     bar: root.bar
     owner: root
     open: root.popupOpen
-    strings: strings
+    strings: translations
 
     sessionState: root.sessionState
     sessionPreset: root.sessionData.preset || ""

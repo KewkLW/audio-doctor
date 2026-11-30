@@ -38,5 +38,6 @@
   "whitelisted.empty": "No whitelisted apps",
   "action.whitelistRemove": "Remove",
   "error.actionFailed": "Command failed (exit %1)",
+  "error.actionSpawnFailed": "Could not start omarchy-studio-session",
   "error.invalidItem": "Invalid item identifier"
 }
