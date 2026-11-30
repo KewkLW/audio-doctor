@@ -129,17 +129,30 @@ def open_rw(path):
             os.makedirs(d, exist_ok=True)
         created = not os.path.exists(path)
         con = sqlite3.connect(path)
+    except (OSError, sqlite3.Error) as exc:
+        raise RunError(f"cannot open database for writing: {exc}") from None
+    try:
+        # Check what the file is before writing anything to it.
+        tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if tables:
+            row = None
+            if "meta" in tables:
+                row = con.execute("SELECT value FROM meta WHERE key='db_version'").fetchone()
+            if row is None:
+                raise RunError("not a plugin-compat-db database (refusing to write to it)")
+            if row[0] != str(DB_VERSION):
+                raise RunError(f"database version {row[0]} is not supported (expected {DB_VERSION})")
         with con:
             for stmt in _DDL:
                 con.execute(stmt)
-            row = con.execute("SELECT value FROM meta WHERE key='db_version'").fetchone()
-            if row is None:
+            if not tables:
                 con.execute("INSERT INTO meta (key, value) VALUES ('db_version', ?)", (str(DB_VERSION),))
                 con.execute("INSERT INTO meta (key, value) VALUES ('created_at', ?)", (_now(),))
-            elif row[0] != str(DB_VERSION):
-                con.close()
-                raise RunError(f"database version {row[0]} is not supported (expected {DB_VERSION})")
-    except (OSError, sqlite3.Error) as exc:
+    except RunError:
+        con.close()
+        raise
+    except sqlite3.Error as exc:
+        con.close()
         raise RunError(f"cannot open database for writing: {exc}") from None
     return con, created
 

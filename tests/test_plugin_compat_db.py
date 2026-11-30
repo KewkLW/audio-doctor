@@ -174,6 +174,34 @@ class PluginCompatDbTests(unittest.TestCase):
         self.assertTrue(os.path.isfile(os.path.join(self.home, ".local", "share", "omarchy-studio", "plugin-compat.db")))
         self.assertFalse(os.path.exists(self.xdg))
 
+    def test_unsupported_version_and_foreign_db_are_refused(self):
+        self.js("init")
+        con = sqlite3.connect(self.db)
+        with con:
+            con.execute("UPDATE meta SET value='99' WHERE key='db_version'")
+        con.close()
+        for args in (("init",), ("record", "--plugin", "p1", "--runtime", "1", "--grade", "red"),
+                     ("grade",), ("diff", "1", "2")):
+            r = self.run_tool(*args)
+            self.assertEqual(r.returncode, 1, f"{args}: {r.stderr}")
+            self.assertNotIn("Traceback", r.stderr)
+            if args[0] in ("init", "record"):
+                self.assertIn("version 99 is not supported", r.stderr)
+            else:
+                self.assertIn("unsupported version", r.stderr)
+        foreign = os.path.join(self.tmp, "foreign.db")
+        con = sqlite3.connect(foreign)
+        with con:
+            con.execute("CREATE TABLE other (x INTEGER)")
+        con.close()
+        r = self.run_tool("--db", foreign, "record", "--plugin", "p1", "--runtime", "1", "--grade", "red")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("not a plugin-compat-db database", r.stderr)
+        con = sqlite3.connect(foreign)
+        tables = {t[0] for t in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        con.close()
+        self.assertEqual(tables, {"other"}, "wrote tables into a foreign database")
+
     def test_db_override(self):
         alt = os.path.join(self.tmp, "alt", "x.db")
         self.js("--db", alt, "init")
