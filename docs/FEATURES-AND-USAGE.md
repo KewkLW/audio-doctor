@@ -14,16 +14,17 @@ Contents:
 
 ## 1. Safety model
 
-- Diagnose first, change nothing by default. Every command without options only reads and measures.
+- Diagnose first. `audio-doctor`, `config-audit`, `whatis`, `pw-err-watch`, `plugin-inventory`, `omarchy-studio-runtime`, `omarchy-studio-stems`, and the `status` views only read. Tools that write (`install`, `undo`, `update --apply`, `session on|off|unpause|whitelist`, `rates apply|undo`, `freeze freeze|unfreeze|snapshot-versions`, `plugin-compat-db init|import-inventory|record|export-html`, `--fix`) do so only when you name the command, and most take `--dry-run`.
+- `omarchy-audio-audit` with no options is the full measured run: one sudo approval, a buffer size sweep with a silent stream, and `stress-ng` load. Use `status` or `report` to read saved runs without measuring.
 - No command restarts PipeWire, pipewire-pulse, or WirePlumber.
-- No command raises a volume. Only `audio-doctor --tone` plays sound (a quiet -30 dBFS 440 Hz tone), and only when you pass it.
-- `-h` / `--help` prints usage and exits 0 without running anything. Unknown flags print usage on stderr and exit 2.
+- No command raises a volume. Only `audio-doctor --tone` makes an audible sound (a quiet -30 dBFS 440 Hz tone), and only when you pass it.
+- `-h` / `--help` prints usage and exits 0 without running anything, and unknown flags print usage on stderr and exit 2, on every kit command. The RME module helper `studio-keepalive` is the exception: it accepts only `on`, `off`, `status` and answers anything else with its usage line and exit 1.
 - Sudo: `omarchy-audio-audit` asks once per run for its read-only root probes (skip with `--no-root`). `omarchy-studio install --install-deps` (without `--dry-run`) runs one `sudo pacman -S --needed ...`. Nothing else uses sudo.
 - State and results live in `~/.local/state/omarchy-studio/`. `omarchy-studio undo` never deletes them.
 
 ## 2. Feature list
 
-Commands are listed by their installed name. From a checkout, the tools in `audit/` run as `./audit/<name>`; the top level tools run as `./<name>`.
+Commands are listed by their installed name (`install.sh` puts them in `~/.local/bin`). From a checkout, `omarchy-studio`, `audio-doctor`, `config-audit`, `whatis`, `omarchy-audio-audit`, and `omarchy-audio-watch` run as `./<name>`; `footprint`, `pw-err-watch`, `plugin-inventory`, `plugin-compat-db`, `studio-keepalive`, and every `omarchy-studio-*` tool live in `audit/` and run as `./audit/<name>`.
 
 ### Front end
 
@@ -120,6 +121,9 @@ omarchy-studio first-run            # baseline recommendations: governor, preemp
 omarchy-studio first-run --no-audio # /proc, /sys and config files only (safe under an audio hold)
 omarchy-studio update               # version, git state against the local upstream ref (no fetch), pending migrations
 omarchy-studio update --apply       # run pending migrations
+omarchy-studio doctor               # audio-doctor (passive live diagnosis) then config-audit
+omarchy-studio doctor --audit       # config-audit only, no live graph read
+omarchy-studio help                 # usage, exit 0 (same as -h / --help, before or after a command)
 ```
 
 ## 5. Usage by tool
@@ -276,7 +280,7 @@ omarchy-studio stems --tolerance-ms 5 kick.wav bass.wav                  # allow
 omarchy-studio stems --json ~/Exports/song-stems > manifest.json         # delivery manifest
 ```
 
-A line `DELIVERABLE: 0 error(s)` and exit 0 means the folder is ready to send. Warnings (for example a silent channel) do not fail the run; errors (rate, bits, channels, length, clipping at or above -0.1 dBFS peak, corrupt files) exit 1.
+A line `DELIVERABLE: 0 error(s)` and exit 0 means the folder is ready to send. Warnings do not fail the run: silent stems, silent channels, and mixed bit depths or channel counts when you did not ask for one. Errors exit 1: mixed sample rates, a length difference above `--tolerance-ms`, a deviation from `--rate`, `--bits`, or `--channels`, clipping (peak at or above -0.1 dBFS), and empty, truncated, corrupt, or non-PCM files.
 
 ### 5.13 plugin-inventory and plugin-compat-db
 
