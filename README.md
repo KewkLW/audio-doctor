@@ -24,7 +24,7 @@ Make sure `~/.local/bin` is on your `PATH`. Every command supports `-h` / `--hel
 |---|---|
 | `omarchy-studio install [--start\|--no-start] [--force] [--link] [--first-run [--no-audio]] [--install-deps [--dry-run]]` | Runs `install.sh` from this checkout (no sudo by default), then prints the first-run hardware report. A fresh install records bundled migrations as applied so `update` shows none pending. `--first-run` prints the full hardware plus baseline report after install (`--no-audio` skips PipeWire). `--install-deps` installs missing required Arch packages first with one `sudo pacman -S --needed ...` call; add `--dry-run` to print that command without running anything. |
 | `omarchy-studio undo` | Runs `uninstall.sh`: removes everything `install.sh` placed and keeps your data in `~/.local/state/omarchy-studio/`. |
-| `omarchy-studio status` | Shows what is installed (manifest, commands, watch unit, modules) and the detected hardware. |
+| `omarchy-studio status [--graph] [--no-audio]` | Shows what is installed (manifest, commands, watch unit, modules), the detected hardware, and the `graph` object (`quantum`, `rate`, `force_quantum`, `force_rate`, `allowed_rates`, `latency_ms`, `dsp_load`). Plain `status` runs no PipeWire tool and sets every `graph` value to `null`. `--graph` reads it live with one passive `pw-metadata -n settings 0` and one `pw-top -b -n 2` (read-only, plays nothing, ~1 s). `--no-audio` skips PipeWire tools and forces all `graph` values to `null` (wins over `--graph`). |
 | `omarchy-studio detect` | Runs the read-only first-run hardware report: audio interfaces, CPU P-core / E-core topology, and GPU. |
 | `omarchy-studio first-run [--no-audio]` | Read-only hardware report plus baseline recommendations (CPU governor, kernel preemption, threaded interrupts, realtime limits, USB power, power tuners, NVIDIA driver, PipeWire graph buffer size). Plays nothing. Reads the live graph clock with one passive `pw-metadata -n settings 0`; `--no-audio` reads `/proc`, `/sys`, and config files only (no PipeWire tool, safe under an audio hold). Names `omarchy-audio-audit --first-run` as the next step without starting it. |
 | `omarchy-studio doctor [--audit]` | Runs `audio-doctor` (passive live diagnosis, plays nothing) then `config-audit`. `--audit` runs `config-audit` only. |
@@ -44,7 +44,8 @@ Pass `--json` in any position for machine-readable JSON on stdout (with `install
 | `omarchy-audio-audit` | Measures realtime fitness: timer latency with and without CPU sleep states, xruns per buffer size, power settings, and disk wake latency. Writes `audit.json` and `report.html`. Full run ~12 min, `--quick` ~4 min. `status` and `report [ID]` inspect saved runs read-only (no audio, no sudo). |
 | `omarchy-audio-watch` | Background monitor: every 30 s it logs CPU, NVMe, PipeWire xruns, and NVIDIA GPU metrics if present. Supports `run [--interval 30]`, `status`, `event "text"`, and `report [OUT.html] [--since 'YYYY-MM-DD HH:MM']`. Runs as a user service once started. |
 | `footprint` | `footprint NAME [--secs 30]` snapshots CPU, memory, threads, and the PipeWire graph; `footprint compare A B` shows the delta (for example before and after loading a DAW project); `footprint list` (or `status`) lists saved snapshots. |
-| `audit/pw-err-watch` | Read-only per-node PipeWire `ERR` watcher backed by `pw-top -b -n 2`. Skips unmeasured rows (`W/Q` of `???` or `---`) so initial frames never cause fake `ERR=0` resets, re-baselines cleanly when nodes vanish and reappear, and gates RME nodes on `modules/rme-adi2/detect`. Options: `--once`, `--count N`, `--interval SECS` (default `2.0`), `--json`. |
+| `audit/pw-err-watch` | Read-only per-node PipeWire `ERR` watcher backed by `pw-top -b -n 2`. Skips unmeasured rows (`W/Q` of `???` or `---`) so initial frames never cause fake `ERR=0` resets, re-baselines cleanly when nodes vanish and reappear, and gates RME nodes on `modules/rme-adi2/detect`. Each poll also reports the active graph `driver` object (`name`, `id`, `quantum`, `rate`, `latency_ms`, `dsp_load`, `busy_over_quantum`, `xruns`) from the last measured frame when present; counted reports also carry the last poll's `driver`. Options: `--once`, `--count N`, `--interval SECS` (default `2.0`), `--json`. |
+| `audit/plugin-inventory` | Read-only Linux native (LV2, CLAP, VST3, VST2) and bridged Windows (`yabridgectl status`) plugin scanner. Never launches Wine, loads plugins, plays audio, or writes files. Emits privacy-safe aggregate counts and path categories (never raw user paths or plugin names). Options: `--json`, `--no-yabridge`, `--lv2-dir DIR`, `--clap-dir DIR`, `--vst3-dir DIR`, `--vst2-dir DIR`, `--yabridgectl PATH` (or `none`). |
 
 All commands accept `-h` / `--help` (exit 0 without running) and reject unknown flags with usage on stderr (exit 2). Run without options, `audio-doctor` and `config-audit` only read and measure; `--fix` (both) relinks streams whose target is present, `--secs N` (`audio-doctor`) sets the metering window (default `1.0`), and `--tone` (`audio-doctor`) plays a quiet test tone.
 
@@ -53,7 +54,8 @@ All commands accept `-h` / `--help` (exit 0 without running) and reject unknown 
 Every kit command supports `--json` on stdout:
 
 ```bash
-omarchy-studio --json status                        # also works with install, undo, detect, first-run, doctor, update
+omarchy-studio --json status                        # also works with install, undo, detect, first-run, doctor, update (graph values are null without --graph)
+omarchy-studio status --graph --json                # status JSON with passive live graph read (pw-metadata + pw-top; --no-audio forces null graph values)
 omarchy-studio first-run --no-audio --json          # read-only hardware + baseline JSON without calling PipeWire
 omarchy-studio install --install-deps --dry-run --json  # missing required packages + pacman command JSON (no sudo)
 audio-doctor --json                                 # full hop-by-hop JSON report (or --audit --json)
@@ -65,7 +67,8 @@ omarchy-audio-watch status --json                   # watcher status + latest sa
 omarchy-audio-watch report [--since ...] --json     # JSON summary (optionally also writes OUT.html)
 omarchy-audio-watch event "note" --json             # append event marker and print JSON
 footprint list --json                               # list snapshots (bare --json runs list --json; also NAME / compare A B)
-audit/pw-err-watch --once --json                    # single JSON report (--count N for N polls; omit for streaming JSON lines)
+audit/pw-err-watch --once --json                    # single JSON report with optional driver object (--count N for N polls; omit for streaming JSON lines)
+audit/plugin-inventory --json                       # read-only native + yabridge plugin inventory JSON (--no-yabridge skips yabridgectl)
 ```
 
 ## Dead-capture detection (G24)
@@ -89,7 +92,7 @@ audit/pw-err-watch --once --json                    # single JSON report (--coun
 - the device modules from `modules/` in `~/.local/share/audio-doctor/modules/`
 - a manifest of all of the above in `~/.local/share/audio-doctor/install-manifest`
 
-`audit/pw-err-watch` can be run directly from the checkout (`./audit/pw-err-watch`).
+`audit/pw-err-watch` and `audit/plugin-inventory` can be run directly from the checkout (`./audit/pw-err-watch`, `./audit/plugin-inventory`).
 
 `install.sh` honours `XDG_CONFIG_HOME` and `XDG_DATA_HOME`. `--bindir DIR` puts the commands in `DIR` instead (device modules are told the bin dir via `XDG_BIN_HOME`). If a file it wants to place already exists and was not placed by it, or was placed by it and changed since, it leaves that file alone, says so, and exits 1 (`--force` replaces it). A module whose files were not all placed by this run is not run at all. If a required tool is missing it still installs, prints the `pacman` package to add, and exits 1.
 
@@ -167,9 +170,11 @@ python3 -I tests/test_cli_safety.py
 python3 -I tests/test_json_output.py
 python3 -I tests/test_audio_doctor_hardening.py
 python3 -I tests/test_omarchy_studio.py
+python3 -I tests/test_graph_telemetry.py
+python3 -I tests/test_plugin_inventory.py
 ```
 
-`tests/install-roundtrip.sh` installs into throwaway `HOME` directories under `/tmp`, verifies manifests, runs installed commands in safe no-audio modes, tests failure and interrupt paths, uninstalls cleanly, and proves your real home install is untouched. The Python suites test `--help`, unknown flags, `--json` output, G24 dead-capture classification, `pw-err-watch` parsing and re-baselining, `omarchy-studio` subcommands, and RME gating offline.
+`tests/install-roundtrip.sh` installs into throwaway `HOME` directories under `/tmp`, verifies manifests, runs installed commands in safe no-audio modes, tests failure and interrupt paths, uninstalls cleanly, and proves your real home install is untouched. The Python suites test `--help`, unknown flags, `--json` output, G24 dead-capture classification, `pw-err-watch` parsing, re-baselining, and `driver` telemetry, `omarchy-studio` subcommands and `status --graph`, `audit/plugin-inventory` scanning and privacy filtering, and RME gating offline.
 
 ## License
 
