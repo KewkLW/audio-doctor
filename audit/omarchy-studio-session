@@ -78,8 +78,8 @@ or killed. Exit codes: 0 ok, 1 a step failed (named on stderr), 2 bad usage.
 # Unit name patterns that are never paused (fnmatch, case-insensitive).
 PROTECTED_UNIT_PATTERNS = (
     # sound servers and session managers
-    "pipewire*", "wireplumber*", "pulseaudio*", "jack*", "jackd*", "a2jmidid*",
-    "rtkit*", "pipewire-media-session*",
+    "pipewire*", "*pipewire*", "wireplumber*", "pulseaudio*", "jack*", "jackd*", "a2jmidid*",
+    "rtkit*", "*audio*",
     # the kit's safety watchers and keepalive
     "*watch*", "pw-err-watch*", "studio-keepalive*", "omarchy-studio*",
     "omarchy-memory*", "omarchy-disk*", "*oomd*", "omarchy-sleep-lock*",
@@ -90,7 +90,7 @@ PROTECTED_UNIT_PATTERNS = (
     "hypr*", "uwsm*", "wayland-wm*", "wayland-session*", "omarchy-shell*", "*quickshell*",
     "waybar*", "mako*", "swayosd*", "walker*", "elephant*", "dbus*", "xdg-*",
     "*portal*", "at-spi*", "gnome-keyring*", "*keyring*", "*polkit*", "gvfs*",
-    "systemd-*", "init.scope", "*.slice", "*.target", "*.socket",
+    "dconf*", "*fcitx*", "ibus*", "systemd-*", "init.scope", "*.slice", "*.target", "*.socket",
 )
 
 # Process names whose presence inside a unit's cgroup protects the unit.
@@ -98,8 +98,15 @@ PROTECTED_PROCESS_NAMES = (
     "pipewire", "pipewire-pulse", "wireplumber", "pulseaudio", "jackd",
     "claude", "codex", "agy", "gemini", "omarchy-agent", "roomctl", "bounty",
     "pw-err-watch", "omarchy-audio-watch", "studio-keepalive",
-    "hyprland", "Hyprland", "quickshell", "qs", "waybar", "systemd",
+    "hyprland", "Hyprland", "quickshell", "qs", "waybar", "systemd", "fcitx5", "ibus-daemon",
+    # terminal emulators and multiplexers hold the ptys agents write to
+    "ghostty", "foot", "alacritty", "kitty", "wezterm", "wezterm-gui", "konsole",
+    "gnome-terminal-server", "xterm", "tmux", "tmux: server", "screen", "zellij",
 )
+
+# Agent names matched as whole words anywhere in a process's command line
+# (e.g. a desktop agent app whose binary has another name but a data dir named after it).
+PROTECTED_CMDLINE_WORDS = ("claude", "codex", "agy", "antigravity", "gemini")
 
 UNIT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9@._:\\-]*$")
 PAUSABLE_SUFFIXES = (".service", ".scope")
@@ -309,6 +316,7 @@ def _cgroup_pids(env, cgroup):
 
 
 def _proc_names(env, pid):
+    """comm, argv[0..1] basenames, and agent words found anywhere in the command line."""
     proc = env.get("OMARCHY_STUDIO_SESSION_PROC") or "/proc"
     names = set()
     try:
@@ -321,6 +329,8 @@ def _proc_names(env, pid):
             argv = [a.decode("utf-8", "replace") for a in f.read().split(b"\0") if a]
         for a in argv[:2]:
             names.add(os.path.basename(a))
+        words = set(re.split(r"[^a-z0-9]+", " ".join(argv).lower()))
+        names.update(w for w in PROTECTED_CMDLINE_WORDS if w in words)
     except OSError:
         pass
     return names
@@ -340,7 +350,7 @@ def protected_reason(unit, info, env):
             return "this session's own unit"
     if cg:
         for pid in _cgroup_pids(env, cg):
-            hit = _proc_names(env, pid) & set(PROTECTED_PROCESS_NAMES)
+            hit = _proc_names(env, pid) & (set(PROTECTED_PROCESS_NAMES) | set(PROTECTED_CMDLINE_WORDS))
             if hit:
                 return f"runs a protected process ({sorted(hit)[0]})"
     return None
@@ -456,9 +466,16 @@ def cmd_on(runner, env, p, dry_run):
         save_state(p, state)  # record before the change
         rc, _out, err = runner.run(["freeze", "--", unit])
         if rc != 0:
-            state["paused"] = [e for e in state["paused"] if e is not entry]
-            save_state(p, state)
-            res["failed"].append({"id": unit, "error": (err.strip() or f"systemctl freeze exit {rc}")[:300]})
+            msg = (err.strip() or f"systemctl freeze exit {rc}")[:300]
+            # Drop the record only when the unit is provably not frozen. After a timeout
+            # or with the freeze state unknown, keep it so `off`/`unpause` can thaw it.
+            after = unit_info(runner, unit)["FreezerState"]
+            if rc != 124 and after == "running":
+                state["paused"] = [e for e in state["paused"] if e is not entry]
+                save_state(p, state)
+            else:
+                msg += f" (freezer state now {after or 'unknown'}; kept in state so off can resume it)"
+            res["failed"].append({"id": unit, "error": msg})
             continue
         res["paused"].append(unit)
     res["ok"] = not res["failed"]

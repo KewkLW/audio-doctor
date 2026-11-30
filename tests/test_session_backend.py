@@ -425,6 +425,30 @@ class PauseResumeTests(Base):
         self.assertEqual(res["paused"], ["app-chat-c.scope"])
         self.assertEqual([e["id"] for e in self.state()["paused"]], ["app-chat-c.scope"])
 
+    def test_freeze_timeout_or_unknown_state_keeps_entry_so_off_can_thaw(self):
+        """A freeze that timed out may still complete: the record stays and off thaws it."""
+        self.write_park("sync-a.service")
+
+        class SlowFreeze(FakeRunner):
+            def run(self, args):
+                if args[0] == "freeze":
+                    self.calls.append(list(args))
+                    self.units[args[-1]]["FreezerState"] = "freezing"
+                    return 124, "", "systemctl: timed out"
+                return super().run(args)
+
+        r = SlowFreeze(standard_units())
+        rc, res, _ = self.run_json(r, "on")
+        self.assertEqual(rc, 1)
+        self.assertEqual([f["id"] for f in res["failed"]], ["sync-a.service"])
+        self.assertIn("kept in state", res["failed"][0]["error"])
+        self.assertEqual([e["id"] for e in self.state()["paused"]], ["sync-a.service"])
+        rc, res, _ = self.run_json(r, "off")
+        self.assertEqual((rc, res["unpaused"]), (0, ["sync-a.service"]))
+        self.assertEqual(r.verbs("thaw"), ["sync-a.service"])
+        self.assertEqual(r.units["sync-a.service"]["FreezerState"], "running")
+        self.assertFalse(os.path.exists(self.state_path))
+
     def test_thaw_of_stopped_unit_drops_entry(self):
         self.write_park("sync-a.service")
         r = FakeRunner(standard_units())
@@ -492,6 +516,34 @@ class ProtectionTests(Base):
         reasons = {s["id"]: s["reason"] for s in res["skipped"]}
         self.assertEqual(reasons["host-g.service"], "this session's own unit")
         self.assertEqual(reasons["mixer-h.service"], "runs a protected process (wireplumber)")
+
+    def test_agent_word_in_cmdline_terminal_hosts_and_desktop_plumbing_protect(self):
+        units = standard_units()
+        for name in ("app-desk-i.scope", "app-term-j.scope", "app-mux-k.service", "plain-l.service"):
+            units[name] = unit(cg=f"{UBASE}/app.slice/{name}")
+        units["input-fcitx5.service"] = unit(cg=UBASE + "/app.slice/input-fcitx5.service")
+        units["dconf.service"] = unit(cg=UBASE + "/app.slice/dconf.service")
+        units["usb-audio-reconnect.service"] = unit(cg=UBASE + "/app.slice/usb-audio-reconnect.service")
+        # a desktop agent app: binary name says nothing, its data dir names the agent
+        self.add_proc(UBASE + "/app.slice/app-desk-i.scope", 501, "DeskApp",
+                      argv0="/opt/deskapp/DeskApp\0--user-data-dir=/var/tmp/u/.config/Codex")
+        self.add_proc(UBASE + "/app.slice/app-term-j.scope", 502, "ghostty")
+        self.add_proc(UBASE + "/app.slice/app-mux-k.service", 503, "tmux: server")
+        # word match only: "geminids" or "claudette" must not count as an agent
+        self.add_proc(UBASE + "/app.slice/plain-l.service", 504, "viewer", argv0="/usr/bin/viewer\0geminids-claudette.png")
+        self.write_park("app-desk-i.scope", "app-term-j.scope", "app-mux-k.service", "plain-l.service",
+                        "input-fcitx5.service", "dconf.service", "usb-audio-reconnect.service")
+        r = FakeRunner(units)
+        rc, res, _ = self.run_json(r, "on")
+        self.assertEqual(rc, 0)
+        self.assertEqual(r.verbs("freeze"), ["plain-l.service"])
+        reasons = {s["id"]: s["reason"] for s in res["skipped"]}
+        self.assertEqual(reasons["app-desk-i.scope"], "runs a protected process (codex)")
+        self.assertEqual(reasons["app-term-j.scope"], "runs a protected process (ghostty)")
+        self.assertEqual(reasons["app-mux-k.service"], "runs a protected process (tmux: server)")
+        self.assertIn("protected unit", reasons["input-fcitx5.service"])
+        self.assertIn("protected unit", reasons["dconf.service"])
+        self.assertIn("protected unit", reasons["usb-audio-reconnect.service"])
 
     def test_recheck_at_apply_point(self):
         """A unit that turns protected between listing and freezing is not frozen."""
