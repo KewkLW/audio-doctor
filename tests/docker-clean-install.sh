@@ -111,10 +111,9 @@ assert not any(c.get("usb_id")=="2a39:3fd2" or c.get("vendor")=="RME" for c in h
 assert "2a39:3fd2" not in json.dumps(d), "RME usb id in status"
 print("version", d["version"], "| installed | %d commands ok | modules %r | %d audio cards" % (len(cmds), [m["name"] for m in i["modules"]], len(h["audio"])))
 ' "$LOGS/status.out" "${KIT[*]}" 2>&1); then ok "status --json: $out"; else bad "status --json: $out"; fi
-  # The RME module, asked directly: device absent, nothing placed.
-  capture rme-status "$HOME/.local/share/audio-doctor/modules/rme-adi2/status" --json
-  if out=$(jq_py 'pl=[p["path"] for p in d["pieces"] if p["state"]=="placed"]; assert not pl, pl; print(len(d["pieces"]), "pieces, none placed")' "$LOGS/rme-status.out" 2>&1)
-  then ok "rme-adi2 status --json: $out"; else rmebad "rme-adi2 status --json: $out"; fi
+  # As the verify skill's no-audio tier: once detect says absent, no RME specific command runs (no module status,
+  # no studio-keepalive); the placed-pieces checks above read the files only.
+  echo "  skip  rme-adi2 status / studio-keepalive: detect reports the device absent"
 
   echo "== omarchy-studio first-run --no-audio --json"
   capture first-run omarchy-studio first-run --no-audio --json
@@ -188,7 +187,7 @@ cleanup() {
   rm -rf "$T"
 }
 trap cleanup EXIT
-trap 'exit 130' INT TERM
+trap 'echo "INTERRUPTED: removing container $NAME"; exit 130' INT TERM
 
 echo "== docker-clean-install: commit $SHA, image $IMAGE, container $NAME"
 git -C "$REPO" bundle create "$T/repo.bundle" HEAD >/dev/null 2>&1 || { echo "FAIL git bundle"; exit 1; }
@@ -200,7 +199,10 @@ docker run --name "$NAME" --pull never \
   --mount type=bind,source="$T",target=/t,readonly \
   --mount type=tmpfs,destination=/sys/bus/usb \
   --mount type=tmpfs,destination=/sys/class/sound \
-  "$IMAGE" bash /t/docker-clean-install.sh --inner-root
+  "$IMAGE" bash /t/docker-clean-install.sh --inner-root &
+# In the background with wait, so INT/TERM reach the traps at once (bash defers them while a foreground child
+# runs) and cleanup's docker rm -f stops the container part way.
+wait $!
 rc=$?
 
 docker rm -f "$NAME" >/dev/null 2>&1
