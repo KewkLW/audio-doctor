@@ -94,6 +94,69 @@ audit/plugin-inventory -h | --help           # usage without scanning
 - Top-level JSON keys: `schema`, `tool`, `read_only`, `totals` (`native`, `bridged`, `all`), `native` (`total`, `by_format`, `by_scope`, `skipped_yabridge_dirs`, `directories`), `yabridge` (`available`, `status`, `total`, `directories_count`, `by_format`, `by_status`, `by_arch`, `by_path_category`, `host_64_present`, `host_32_present`, `chainloaders`), `warnings`.
 - `yabridge.status` degrades cleanly across `ok`, `absent`, `skipped`, and `error`. Environment overrides: `PLUGIN_INVENTORY_LV2_DIRS`, `PLUGIN_INVENTORY_CLAP_DIRS`, `PLUGIN_INVENTORY_VST3_DIRS`, `PLUGIN_INVENTORY_VST2_DIRS`, `PLUGIN_INVENTORY_YABRIDGECTL`.
 
+## omarchy-studio-session: Paused Background Apps backend
+
+`audit/omarchy-studio-session` pauses and resumes opt-in background apps (systemd user units) during a studio session using the cgroup freezer (`systemctl --user freeze` / `thaw`). Nothing is stopped or killed. Only units listed in `$XDG_CONFIG_HOME/omarchy-studio/session-park.list` (one unit per line, `#` starts a comment; empty by default) are candidates. Whitelisted units and protected units (sound servers, safety watchers, agents, the desktop shell, this session's own unit) are never paused.
+
+```
+audit/omarchy-studio-session [--json] [--dry-run] status          # paused items, whitelisted items, and candidates
+audit/omarchy-studio-session [--json] on [--dry-run]              # pause every eligible candidate
+audit/omarchy-studio-session [--json] off [--dry-run]             # resume every item this tool paused
+audit/omarchy-studio-session [--json] unpause <id> [--dry-run]    # resume one paused item now and update state
+audit/omarchy-studio-session [--json] whitelist list              # items that are never paused
+audit/omarchy-studio-session [--json] whitelist add <id>          # never pause <id>; resumes it now if paused
+audit/omarchy-studio-session [--json] whitelist remove <id>       # allow <id> to be paused again
+audit/omarchy-studio-session -h | --help                          # usage without changing anything
+```
+
+- `<id>` is a systemd user unit name (`example.service`, `app-example.scope`); a bare name means `<name>.service`.
+- XDG paths: opt-in park list `$XDG_CONFIG_HOME/omarchy-studio/session-park.list`, whitelist `$XDG_CONFIG_HOME/omarchy-studio/session-whitelist.json`, state `$XDG_STATE_HOME/omarchy-studio/session.state.json`.
+- JSON schema: `omarchy-studio.session.v1` (`--json` accepted before or after the subcommand; strict RFC 8259 JSON). Exit codes: `0` ok, `1` step failed (named on stderr), `2` bad usage. Never uses sudo or touches PipeWire.
+
+## plugins/omarchy-studio: Omarchy shell bar widget and popup
+
+`plugins/omarchy-studio/` is the native Omarchy shell QML bar widget and popup card (`BarWidget.qml`, `StudioPopup.qml`, `StudioModel.js`, `PlainText.qml`, `manifest.json`, `i18n/en.json`). It displays live PipeWire graph telemetry (`omarchy-studio status --graph --json`, `pw-err-watch --once --json`), a Session Mode toggle, and the Paused Background Apps list with Unpause and Whitelist controls (`omarchy-studio-session`).
+
+```
+omarchy agent look plugin ./plugins/omarchy-studio    # preview in the Omarchy shell without touching the live bar
+```
+
+- Staged in the checkout; does not edit `~/.config/omarchy/plugins/`. Left click opens or closes the popup card; right click refreshes telemetry immediately.
+- Note (G54): `manifest.json` uses the first-party id `omarchy.studio`. `omarchy plugin validate` reserves the `omarchy.*` namespace for first-party plugins in `$OMARCHY_PATH/shell/plugins/`, whereas user-installed plugins in `~/.config/omarchy/plugins/` require a non-reserved plugin id.
+
+## omarchy-studio-rates: resampling audit and 10-studio-rates.conf
+
+`audit/omarchy-studio-rates` audits PipeWire sample-rate resampling and manages the generic `10-studio-rates.conf` drop-in (`44100/48000/88200/96000/176400/192000` Hz, no `force-rate`). It never restarts PipeWire, never writes live PipeWire metadata, and plays no audio.
+
+```
+audit/omarchy-studio-rates [--json] status             # passively read clock.force-rate and clock.allowed-rates via pw-metadata -n settings 0
+audit/omarchy-studio-rates [--json] render             # print the generic 10-studio-rates.conf drop-in
+audit/omarchy-studio-rates [--json] apply [--dry-run]  # write $XDG_CONFIG_HOME/pipewire/pipewire.conf.d/10-studio-rates.conf + backup manifest
+audit/omarchy-studio-rates [--json] undo [--dry-run]   # restore or remove 10-studio-rates.conf using the backup manifest
+audit/omarchy-studio-rates -h | --help                 # usage without running anything
+```
+
+- `--json` and `-h` / `--help` are accepted in any position. Schema: `omarchy-studio.rates.v1`. Backup manifest: `$XDG_STATE_HOME/omarchy-studio/rates-manifest.json`.
+- `status` degrades cleanly with `null` clock fields when PipeWire is absent, and warns if `clock.force-rate` is forcing resampling. New drop-ins take effect at the next PipeWire start (login or reboot). Exit codes: `0` ok, `1` error, `2` bad usage.
+
+## plugin-compat-db: SQLite plugin compatibility database and pre-switch grader
+
+`audit/plugin-compat-db` maintains a local SQLite database of per-runtime plugin test grades so a Wine / yabridge runtime switch can be graded before making it. Read-only toward the system: never launches Wine, never loads a plugin, plays no audio.
+
+```
+audit/plugin-compat-db [--json] [--db PATH] init                                    # create database (no-op if it exists)
+audit/plugin-compat-db [--json] [--db PATH] import-inventory [--file PATH]          # import a plugin-inventory --json snapshot (stdin if --file omitted or '-')
+audit/plugin-compat-db [--json] [--db PATH] record --plugin ID --runtime VER --grade green|amber|red \
+    [--loads] [--draws] [--clicks] [--keys] [--audio] [--license STATE] [--note TEXT]
+audit/plugin-compat-db [--json] [--db PATH] grade [--runtime VER]                   # green/amber/red/untested summary and breakdown
+audit/plugin-compat-db [--json] [--db PATH] diff VER1 VER2                          # regressions, improvements, unchanged, only in one
+audit/plugin-compat-db [--json] [--db PATH] export-html --out PATH                  # write self-contained local HTML status page
+audit/plugin-compat-db -h | --help                                                  # usage without touching anything
+```
+
+- Default DB: `$XDG_DATA_HOME/omarchy-studio/plugin-compat.db` (`XDG_DATA_HOME` defaults to `~/.local/share`). Schema: `omarchy-studio.plugin-compat-db.v1`.
+- Plugin IDs are opaque user-chosen labels (`plugin-inventory` never emits plugin names). `untested` equals `totals.all` (native + bridged) in the newest inventory snapshot minus distinct graded plugin IDs (floor 0). `grade`, `diff`, and `export-html` open the DB read-only. Exit codes: `0` ok, `1` runtime error, `2` usage error.
+
 ## omarchy-audio-audit: baseline, first install, power checks
 
 `omarchy-audio-audit` measures how fit the machine is for realtime audio. Run it on a first install (`--first-run`), before/after any tuning change, and when troubleshooting crackles or latency.

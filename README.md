@@ -46,6 +46,10 @@ Pass `--json` in any position for machine-readable JSON on stdout (with `install
 | `footprint` | `footprint NAME [--secs 30]` snapshots CPU, memory, threads, and the PipeWire graph; `footprint compare A B` shows the delta (for example before and after loading a DAW project); `footprint list` (or `status`) lists saved snapshots. |
 | `audit/pw-err-watch` | Read-only per-node PipeWire `ERR` watcher backed by `pw-top -b -n 2`. Skips unmeasured rows (`W/Q` of `???` or `---`) so initial frames never cause fake `ERR=0` resets, re-baselines cleanly when nodes vanish and reappear, and gates RME nodes on `modules/rme-adi2/detect`. Each poll also reports the active graph `driver` object (`name`, `id`, `quantum`, `rate`, `latency_ms`, `dsp_load`, `busy_over_quantum`, `xruns`) from the last measured frame when present; counted reports also carry the last poll's `driver`. Options: `--once`, `--count N`, `--interval SECS` (default `2.0`), `--json`. |
 | `audit/plugin-inventory` | Read-only Linux native (LV2, CLAP, VST3, VST2) and bridged Windows (`yabridgectl status`) plugin scanner. Never launches Wine, loads plugins, plays audio, or writes files. Emits privacy-safe aggregate counts and path categories (never raw user paths or plugin names). Options: `--json`, `--no-yabridge`, `--lv2-dir DIR`, `--clap-dir DIR`, `--vst3-dir DIR`, `--vst2-dir DIR`, `--yabridgectl PATH` (or `none`). |
+| `audit/omarchy-studio-session` | Pause and resume opt-in background apps (systemd user units) during a studio session using the cgroup freezer (`systemctl --user freeze` / `thaw`; nothing is stopped or killed). Commands: `status`, `on`, `off`, `unpause <id>`, `whitelist list`, `whitelist add <id>`, `whitelist remove <id>`. Options: `--json`, `--dry-run`, `-h` / `--help`. Reads candidates from `$XDG_CONFIG_HOME/omarchy-studio/session-park.list`, writes whitelist to `$XDG_CONFIG_HOME/omarchy-studio/session-whitelist.json` and state to `$XDG_STATE_HOME/omarchy-studio/session.state.json`. Protected units (sound servers, safety watchers, agents, desktop shell, own unit) are never paused. |
+| `audit/omarchy-studio-rates` | PipeWire sample-rate resampling audit and generic drop-in manager. Commands: `status` (passively reads `clock.force-rate` and `clock.allowed-rates` via `pw-metadata -n settings 0` and warns if `force-rate` forces resampling), `render` (prints the generic `10-studio-rates.conf` for 44100/48000/88200/96000/176400/192000 Hz with no `force-rate`), `apply [--dry-run]` (writes `$XDG_CONFIG_HOME/pipewire/pipewire.conf.d/10-studio-rates.conf` with backup manifest `$XDG_STATE_HOME/omarchy-studio/rates-manifest.json`), `undo [--dry-run]`. Options: `--json`, `--dry-run`, `-h` / `--help`. Never restarts PipeWire or modifies live metadata. |
+| `audit/plugin-compat-db` | Local SQLite plugin compatibility database and pre-switch grader. Read-only toward the system (never launches Wine, never loads plugins, plays no audio). Commands: `init`, `import-inventory [--file PATH]`, `record --plugin ID --runtime VER --grade green\|amber\|red [--loads] [--draws] [--clicks] [--keys] [--audio] [--license STATE] [--note TEXT]`, `grade [--runtime VER]`, `diff VER1 VER2`, `export-html --out PATH`. Options: `--json`, `--db PATH` (default `$XDG_DATA_HOME/omarchy-studio/plugin-compat.db`), `-h` / `--help`. |
+| `plugins/omarchy-studio/` | Native Omarchy shell QML bar widget and popup card (`omarchy.studio`) showing live PipeWire graph telemetry (`omarchy-studio status --graph --json`, `pw-err-watch --once --json`), Session Mode toggle, and Paused Background Apps with Unpause and Whitelist controls (`omarchy-studio-session`). Staged in-repo; preview with `omarchy agent look plugin ./plugins/omarchy-studio`. Note (G54): `manifest.json` uses the first-party `omarchy.studio` id (`omarchy.*` is reserved by `omarchy plugin validate` for first-party plugins in `$OMARCHY_PATH/shell/plugins/`, whereas user-installed plugins in `~/.config/omarchy/plugins/` require a non-reserved id). |
 
 All commands accept `-h` / `--help` (exit 0 without running) and reject unknown flags with usage on stderr (exit 2). Run without options, `audio-doctor` and `config-audit` only read and measure; `--fix` (both) relinks streams whose target is present, `--secs N` (`audio-doctor`) sets the metering window (default `1.0`), and `--tone` (`audio-doctor`) plays a quiet test tone.
 
@@ -69,6 +73,9 @@ omarchy-audio-watch event "note" --json             # append event marker and pr
 footprint list --json                               # list snapshots (bare --json runs list --json; also NAME / compare A B)
 audit/pw-err-watch --once --json                    # single JSON report with optional driver object (--count N for N polls; omit for streaming JSON lines)
 audit/plugin-inventory --json                       # read-only native + yabridge plugin inventory JSON (--no-yabridge skips yabridgectl)
+audit/omarchy-studio-session status --json          # paused items, whitelisted items, and candidates (also on, off, unpause, whitelist; supports --dry-run)
+audit/omarchy-studio-rates status --json            # passive PipeWire rate audit + drop-in state (also render, apply --dry-run, undo --dry-run)
+audit/plugin-compat-db grade --json                 # green/amber/red/untested summary (also init, import-inventory, record, diff, export-html; accepts --db PATH)
 ```
 
 ## Dead-capture detection (G24)
@@ -92,7 +99,7 @@ audit/plugin-inventory --json                       # read-only native + yabridg
 - the device modules from `modules/` in `~/.local/share/audio-doctor/modules/`
 - a manifest of all of the above in `~/.local/share/audio-doctor/install-manifest`
 
-`audit/pw-err-watch` and `audit/plugin-inventory` can be run directly from the checkout (`./audit/pw-err-watch`, `./audit/plugin-inventory`).
+`audit/pw-err-watch`, `audit/plugin-inventory`, `audit/omarchy-studio-session`, `audit/omarchy-studio-rates`, and `audit/plugin-compat-db` can be run directly from the checkout (`./audit/pw-err-watch`, `./audit/plugin-inventory`, `./audit/omarchy-studio-session`, `./audit/omarchy-studio-rates`, `./audit/plugin-compat-db`). `plugins/omarchy-studio/` is staged in the checkout and does not modify `~/.config/omarchy/plugins/` automatically; preview it with `omarchy agent look plugin ./plugins/omarchy-studio` (G54: `manifest.json` uses the first-party `omarchy.studio` id reserved by `omarchy plugin validate` for `$OMARCHY_PATH/shell/plugins/`, while user-installed plugins use a non-reserved id).
 
 `install.sh` honours `XDG_CONFIG_HOME` and `XDG_DATA_HOME`. `--bindir DIR` puts the commands in `DIR` instead (device modules are told the bin dir via `XDG_BIN_HOME`). If a file it wants to place already exists and was not placed by it, or was placed by it and changed since, it leaves that file alone, says so, and exits 1 (`--force` replaces it). A module whose files were not all placed by this run is not run at all. If a required tool is missing it still installs, prints the `pacman` package to add, and exits 1.
 
@@ -143,6 +150,9 @@ Actions that change runtime state only happen when you explicitly invoke them:
 - `omarchy-audio-audit` tests PipeWire buffer sizes one at a time during its sweep and restores the original value on every exit path. It plays a silent stream and adds CPU load (`stress-ng`) while it measures. It refuses the sweep while a DAW is connected.
 - The watch service, once started, samples every 30 s at low priority and writes to `~/.local/state/omarchy-studio/watch/`.
 - A device module that detects its device at install time places its config drop-ins. New PipeWire configuration takes effect at the next PipeWire start; nothing in the kit restarts PipeWire. `omarchy-studio undo` / `uninstall.sh` removes those pieces.
+- `audit/omarchy-studio-session` freezes and thaws only opt-in systemd user units listed in `$XDG_CONFIG_HOME/omarchy-studio/session-park.list` when you run `on`, `off`, `unpause`, or `whitelist add` / `remove`, and stores its whitelist and state under `$XDG_CONFIG_HOME/omarchy-studio/` and `$XDG_STATE_HOME/omarchy-studio/`. It never stops or kills units, never pauses protected units, never uses sudo, and never touches PipeWire.
+- `audit/omarchy-studio-rates apply` writes `$XDG_CONFIG_HOME/pipewire/pipewire.conf.d/10-studio-rates.conf` and a backup manifest in `$XDG_STATE_HOME/omarchy-studio/rates-manifest.json`; `undo` restores or removes it. Neither restarts PipeWire or modifies live metadata.
+- `audit/plugin-compat-db` writes only its SQLite database (default `$XDG_DATA_HOME/omarchy-studio/plugin-compat.db`) on `init`, `import-inventory`, and `record`, plus the requested HTML file on `export-html --out PATH`. It never launches Wine, loads plugins, or touches audio.
 
 ## The one sudo prompt
 
@@ -172,9 +182,12 @@ python3 -I tests/test_audio_doctor_hardening.py
 python3 -I tests/test_omarchy_studio.py
 python3 -I tests/test_graph_telemetry.py
 python3 -I tests/test_plugin_inventory.py
+python3 -I tests/test_session_backend.py
+python3 -I tests/test_studio_rates.py
+python3 -I tests/test_plugin_compat_db.py
 ```
 
-`tests/install-roundtrip.sh` installs into throwaway `HOME` directories under `/tmp`, verifies manifests, runs installed commands in safe no-audio modes, tests failure and interrupt paths, uninstalls cleanly, and proves your real home install is untouched. The Python suites test `--help`, unknown flags, `--json` output, G24 dead-capture classification, `pw-err-watch` parsing, re-baselining, and `driver` telemetry, `omarchy-studio` subcommands and `status --graph`, `audit/plugin-inventory` scanning and privacy filtering, and RME gating offline.
+`tests/install-roundtrip.sh` installs into throwaway `HOME` directories under `/tmp`, verifies manifests, runs installed commands in safe no-audio modes, tests failure and interrupt paths, uninstalls cleanly, and proves your real home install is untouched. The Python suites test `--help`, unknown flags, `--json` output, G24 dead-capture classification, `pw-err-watch` parsing, re-baselining, and `driver` telemetry, `omarchy-studio` subcommands and `status --graph`, `audit/plugin-inventory` scanning and privacy filtering, `audit/omarchy-studio-session` freeze/thaw, protection, and whitelist handling, `audit/omarchy-studio-rates` resampling audit and manifest-backed drop-in apply/undo, `audit/plugin-compat-db` SQLite grading, diffs, and HTML export, and RME gating offline.
 
 ## License
 

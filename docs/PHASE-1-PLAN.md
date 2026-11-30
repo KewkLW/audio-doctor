@@ -1,8 +1,13 @@
 # Phase 1 plan: realtime and latency foundation
 
-Status: blueprint. Nothing in this document changes system settings yet. Every command below is the
-design for later work, except the read-only telemetry already on master in section 4.1
-(`omarchy-studio status --graph` and `pw-err-watch` `driver`) and the read-only checks in section 6.
+Status: blueprint with Wave 6 components now implemented on master. On master today:
+- Read-only telemetry in section 4.1 (`omarchy-studio status --graph` and `pw-err-watch` `driver`) and the read-only checks in section 6.
+- `audit/omarchy-studio-session` (section 1.7): opt-in Paused Background Apps backend via cgroup freezer (`status`, `on`, `off`, `unpause`, `whitelist`) with XDG config/state paths.
+- `audit/omarchy-studio-rates` (section 2.5): passive PipeWire resampling audit (`status`), generic `10-studio-rates.conf` renderer (`render`), and manifest-backed `apply`/`undo`.
+- `plugins/omarchy-studio/` (section 4.4): Omarchy shell QML bar widget and popup card with Paused Background Apps Unpause/Whitelist controls (staged in-repo; see G54 on plugin id).
+- `audit/plugin-compat-db` (section 8): Phase 3 read-only SQLite plugin compatibility database, pre-switch grader, runtime diff, and HTML export.
+
+The remaining items below (full `omarchy-studio session` preset orchestration for quantum/rate/power/DMA hold/DND, live `pw-metadata` apply in `install rates`, and section 3 realtime pieces) remain blueprint for later work.
 
 Phase 1 turns a stock Omarchy install into a low-latency audio workstation with one command, and takes
 it back with one command. It has five parts:
@@ -163,6 +168,29 @@ removes it only after every restore succeeded. Example (synthetic values):
 `state` is `on`, `off` or `stale`. `drift` lists items whose live value no longer matches what the
 session applied (for example someone ran `pw-metadata` by hand). `status` only reads.
 
+### 1.7 Implemented on master (Wave 6): `audit/omarchy-studio-session`
+
+The Paused Background Apps backend (step 7 above) is implemented on master as `audit/omarchy-studio-session`. Instead of stopping units, it uses the cgroup freezer (`systemctl --user freeze` / `thaw`), so paused apps keep their memory and open files and nothing is stopped or killed.
+
+```
+audit/omarchy-studio-session [--json] [--dry-run] <command> [args]
+  status                    paused items, whitelisted items and candidates
+  on [--dry-run]            pause every eligible candidate
+  off [--dry-run]           resume every item this tool paused
+  unpause <id> [--dry-run]  resume one paused item now and update the state
+  whitelist list            items that are never paused
+  whitelist add <id>        never pause <id>; resumes it now if it is paused
+  whitelist remove <id>     allow <id> to be paused again
+```
+
+- Options: `-h` / `--help`, `--json` (strict RFC 8259 JSON, schema `omarchy-studio.session.v1`), `--dry-run`. Exit codes: `0` ok, `1` step failed, `2` bad usage.
+- XDG paths:
+  - Opt-in park list: `$XDG_CONFIG_HOME/omarchy-studio/session-park.list` (one systemd user unit per line, `#` comment; empty by default; bare names default to `<name>.service`).
+  - Whitelist: `$XDG_CONFIG_HOME/omarchy-studio/session-whitelist.json`.
+  - State: `$XDG_STATE_HOME/omarchy-studio/session.state.json`.
+- Safety: protected units (sound servers, safety watchers, agents, desktop shell, and the current session's own unit) are checked at pause time and never paused. Never uses sudo and never touches PipeWire.
+- `status --json` emits `{schema, command, ok, state, since, paused, whitelisted, candidates}` (`state` is `on`, `off`, or `stale`). Steps 1 to 6 of section 1.3 remain blueprint.
+
 ## 2. Sample rates and quantum: generic drop-in templates
 
 Goal: 44.1, 48, 88.2, 96, 176.4 and 192 kHz material reaches the interface at its own rate. A forced
@@ -246,6 +274,27 @@ rm ~/.config/pipewire/pipewire.conf.d/10-studio-rates.conf && pw-metadata -n set
 
 It runs `pw-metadata -n settings 0 clock.force-rate <recorded value>` too, only if
 `install rates` changed it. It also removes the WirePlumber rule if `install rates` placed it.
+
+### 2.5 Implemented on master (Wave 6): `audit/omarchy-studio-rates`
+
+The resampling audit and generic `10-studio-rates.conf` drop-in manager are implemented on master as `audit/omarchy-studio-rates`:
+
+```
+audit/omarchy-studio-rates [--json] COMMAND [options]
+  status             passively read clock.force-rate and clock.allowed-rates via
+                     'pw-metadata -n settings 0' (read-only), warn if force-rate
+                     is forcing resampling, and report drop-in state
+  render             print the generic 10-studio-rates.conf PipeWire drop-in
+                     (44100/48000/88200/96000/176400/192000 Hz, no force-rate)
+  apply [--dry-run]  write $XDG_CONFIG_HOME/pipewire/pipewire.conf.d/10-studio-rates.conf
+                     with a backup manifest; never restarts PipeWire
+  undo [--dry-run]   restore or remove 10-studio-rates.conf using the backup manifest;
+                     never restarts PipeWire
+```
+
+- Options: `--json` (any position, schema `omarchy-studio.rates.v1`), `--dry-run`, `-h` / `--help` (any position). Exit codes: `0` ok, `1` error, `2` bad usage.
+- Paths: drop-in at `$XDG_CONFIG_HOME/pipewire/pipewire.conf.d/10-studio-rates.conf`, backup manifest at `$XDG_STATE_HOME/omarchy-studio/rates-manifest.json`.
+- `status` degrades cleanly with `null` clock fields when PipeWire is absent. `apply` and `undo` never restart PipeWire and never write live PipeWire metadata (changes take effect at the next PipeWire start; live `pw-metadata` apply from section 2.2 and optional WirePlumber per-device rules from section 2.3 remain blueprint).
 
 ## 3. Boot `threadirqs`, rtirq and the E-core cpuset
 
@@ -504,6 +553,18 @@ Display rules:
 - Normal otherwise. Text: `<preset> <latency_ms> ms` when on, `off` when off.
 - A source that fails or prints no JSON leaves its fields as a dash. The widget never guesses.
 
+### 4.4 Implemented on master (Wave 6): `plugins/omarchy-studio/`
+
+The native Omarchy shell QML bar widget and popup card are implemented on master in `plugins/omarchy-studio/` (`manifest.json`, `BarWidget.qml`, `StudioPopup.qml`, `StudioModel.js`, `PlainText.qml`, `i18n/en.json`).
+
+- Live data sources (run via `Quickshell.Io.Process` argument arrays, no shell interpolation):
+  - `omarchy-studio status --graph --json` (`graph.quantum`, `graph.rate`, `graph.latency_ms`, `graph.dsp_load`)
+  - `pw-err-watch --once --json` (`driver.quantum`, `driver.rate`, `driver.latency_ms`, `driver.dsp_load`, `driver.xruns`, `total_errors`)
+  - `omarchy-studio-session status --json` (`state`, `paused`, `whitelisted`)
+- Popup controls: Session Mode toggle (`omarchy-studio-session on` / `off`) and Paused Background Apps management (`omarchy-studio-session unpause <id>`, `whitelist add <id>`, `whitelist remove <id>`). Left click opens or closes the popup card; right click refreshes telemetry immediately.
+- Preview without modifying the live bar: `omarchy agent look plugin ./plugins/omarchy-studio`.
+- Plugin id note (G54): `plugins/omarchy-studio/manifest.json` uses the first-party id `omarchy.studio`. `omarchy plugin validate` reserves the `omarchy.*` namespace for first-party plugins in `$OMARCHY_PATH/shell/plugins/`; user-installed plugins under `~/.config/omarchy/plugins/` require a non-reserved id. The install target (first-party vs user plugin id) is tracked as G54.
+
 ## 5. Before/after measurement checklist
 
 Run every measurement twice, before and after, and compare both runs. One run is not a result.
@@ -570,3 +631,29 @@ except the `AllowedCPUs=` probe, which used a throwaway transient slice and remo
    toggles.
 9. Whether `session on` should also move a DAW that is already running onto the P-cores, or leave
    process placement to the cpuset alone.
+
+## 8. Related Wave 6 deliverable on master: `audit/plugin-compat-db`
+
+Landed alongside the Phase 1 Wave 6 tools is the Phase 3 read-only plugin compatibility database and pre-switch grader at `audit/plugin-compat-db`:
+
+```
+audit/plugin-compat-db [--json] [--db PATH] COMMAND [options]
+  init                          create the database (no-op when it exists)
+  import-inventory [--file PATH]
+                                import one `plugin-inventory --json` report as an
+                                inventory snapshot (reads stdin when --file is
+                                absent or PATH is '-')
+  record --plugin ID --runtime VER --grade green|amber|red
+         [--loads] [--draws] [--clicks] [--keys] [--audio]
+         [--license STATE] [--note TEXT]
+                                record one test result; the newest record for a
+                                plugin and runtime is its current grade
+  grade [--runtime VER]         green/amber/red/untested summary and breakdown
+  diff VER1 VER2                grade changes from runtime VER1 to VER2
+                                (regressions, improvements, unchanged, only in one)
+  export-html --out PATH        write a self-contained local HTML status page
+                                (diffs each runtime against the one recorded before it)
+```
+
+- Options: `-h` / `--help`, `--json` (schema `omarchy-studio.plugin-compat-db.v1`), `--db PATH` (default `$XDG_DATA_HOME/omarchy-studio/plugin-compat.db`). Exit codes: `0` ok, `1` runtime error, `2` usage error.
+- Read-only toward the system: never launches Wine, never loads plugins, plays no audio. `grade`, `diff`, and `export-html` open the SQLite database read-only.
