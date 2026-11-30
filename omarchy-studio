@@ -505,6 +505,8 @@ def _pw_err_watch():
     from importlib.machinery import SourceFileLoader
     import importlib.util
     path = os.path.join(REPO, "audit", "pw-err-watch")
+    keep = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True   # status writes nothing: no __pycache__ next to the kit command
     try:
         loader = SourceFileLoader("pw_err_watch", path)
         mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("pw_err_watch", loader))
@@ -512,6 +514,8 @@ def _pw_err_watch():
         return mod
     except (OSError, SyntaxError, ImportError):
         return None
+    finally:
+        sys.dont_write_bytecode = keep
 
 
 def graph_state(live):

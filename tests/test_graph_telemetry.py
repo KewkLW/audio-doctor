@@ -188,6 +188,21 @@ class PwErrWatchDriverJsonTests(Stubbed):
         r = self.run_cmd(WATCH, "--once", "--json")
         self.assertNotIn("driver", strict(r.stdout))
 
+    def test_streaming_lines_carry_driver(self):
+        self.replay("pw-top", TWO_DRIVERS)
+        p = sp.Popen([WATCH, "--json", "--interval", "0.05"], env=self.env, stdout=sp.PIPE, stderr=sp.PIPE,
+                     stdin=sp.DEVNULL, text=True)
+        with p:
+            try:
+                lines = [p.stdout.readline() for _ in range(3)]
+            finally:
+                p.kill()
+        evs = [strict(ln) for ln in lines]
+        self.assertEqual([ev["poll"] for ev in evs], [1, 2, 3])
+        for ev in evs:
+            self.assertEqual(set(ev["driver"]), DRIVER_KEYS)
+            self.assertEqual((ev["driver"]["name"], ev["driver"]["xruns"]), ("studio_out", 3))
+
     def test_text_mode_shows_driver(self):
         self.replay("pw-top", TWO_DRIVERS)
         r = self.run_cmd(WATCH, "--once")
@@ -265,6 +280,24 @@ class StatusGraphTests(Stubbed):
                    stdin=sp.DEVNULL, timeout=60)
         self.assertEqual((r.returncode, r.stderr), (0, ""))
         self.assertEqual(strict(r.stdout)["graph"], dict.fromkeys(GRAPH_KEYS))
+
+    def test_linked_install_finds_the_parser_and_writes_no_bytecode(self):
+        # install.sh always links omarchy-studio into the checkout; status --graph loads the checkout's
+        # audit/pw-err-watch through the link and leaves no __pycache__ behind.
+        kit = os.path.join(self.tmp, "kit")
+        os.makedirs(os.path.join(kit, "audit"))
+        shutil.copy2(CLI, os.path.join(kit, "omarchy-studio"))
+        shutil.copy2(WATCH, os.path.join(kit, "audit", "pw-err-watch"))
+        link = os.path.join(self.tmp, "bin", "omarchy-studio")
+        os.makedirs(os.path.dirname(link))
+        os.symlink(os.path.join(kit, "omarchy-studio"), link)
+        self.replay("pw-metadata", SETTINGS)
+        self.replay("pw-top", TWO_DRIVERS)
+        r = self.run_cmd(link, "--json", "status", "--graph")
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertEqual(strict(r.stdout)["graph"]["dsp_load"], 0.31)
+        self.assertEqual(sorted(os.listdir(kit)), ["audit", "omarchy-studio"])
+        self.assertEqual(os.listdir(os.path.join(kit, "audit")), ["pw-err-watch"])
 
     def test_usage(self):
         self.assertEqual(self.m.parse_args(["status", "--graph"])[:2], ("status", {"--graph"}))
