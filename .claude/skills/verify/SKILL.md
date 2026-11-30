@@ -40,7 +40,14 @@ reports absent (the same method as `tests/install-roundtrip.sh`). After `detect`
 absent, the block runs no RME specific command (no module `status`, no `studio-keepalive`); it prints
 that they were skipped. It also puts logging stubs for
 everything that could play audio or reach the device (`pw-play`, `pw-cat`, `pw-record`, `pw-metadata`,
-`adi2`, `sudo`, `stress-ng`) first on PATH; step 6 fails if any of them was called.
+`adi2`, `sudo`, `stress-ng`) first on PATH; step 7 fails if any of them was called.
+
+Most kit commands run under that scratch HOME. A version-manager shim (mise) for `python3` or `bash`
+refuses to run there ("config files ... are not trusted"), and every Python command fails before it
+starts. So the block first resolves the real interpreters in the real HOME (`mise which`, else
+`command -v`, never a `*/shims/*` path) and puts their directories ahead of the rest of PATH, the same
+way `bin/verify-gate.sh` does. The guard and stub directories are added after that, so they still come
+first.
 
 ### Safe invocation per command
 
@@ -50,10 +57,12 @@ Every kit command now supports `-h` / `--help` (exit 0 without touching audio or
 |--------------------------------|----------------------------------------|-------------------------------------------------|
 | `audio-doctor`                 | `--help`, `--no-such-flag` (exit 2), `--audit`, `--audit --json` | no arguments (meters live streams), `--tone`, `--fix` |
 | `config-audit`                 | `--help`, `--no-such-flag` (exit 2), no arguments, `--json` (read only) | `--fix` |
-| `whatis`                       | `--help`                               | (`--audio` / `--gui` read live processes: fine, not needed) |
-| `omarchy-audio-audit`          | `--help` (exit 0), an unknown flag (exit 2) | any real run: it plays a silence stream and sweeps buffer sizes |
-| `omarchy-audio-watch`          | `--help`, no arguments (prints usage), unknown command (exit 2) | `run` (long sampler) |
-| `audit/footprint`              | `--help`, no arguments (prints usage), unknown flag (exit 2) | `NAME` (30 s snapshot) |
+| `whatis`                       | `--help`, `--json PID` (reads /proc for one pid) | (`--audio` / `--gui` read live processes: fine, not needed) |
+| `omarchy-audio-audit`          | `--help` (exit 0), an unknown flag (exit 2), `status --json` (scratch HOME) | any real run: it plays a silence stream and sweeps buffer sizes |
+| `omarchy-audio-watch`          | `--help`, no arguments (prints usage), unknown command (exit 2), `status --json` (scratch HOME) | `run` (long sampler) |
+| `audit/footprint`              | `--help`, no arguments (prints usage), unknown flag (exit 2), `list --json` (scratch HOME) | `NAME` (30 s snapshot) |
+| `audit/pw-err-watch`           | `--help` (exit 0, no pw-top run), an unknown flag (exit 2) | any poll: `--once`, `--count N`, no arguments (watches until Ctrl-C) |
+| `omarchy-studio`               | `--help`, `--no-such-flag` (exit 2), `status --json`, `detect --json`, `update --json` (all in a scratch HOME; read only) | `install`, `undo`, `update --apply` (runs migrations), `doctor` without `--audit` (reads the live graph) |
 | `install.sh`                   | `--help`, `--check` (deps only)        | a real install outside a scratch HOME           |
 | `uninstall.sh`                 | `--help`                               | a real uninstall                                |
 | `modules/rme-adi2/detect`      | as is (lsusb / sysfs read only)        |                                                 |
@@ -89,13 +98,24 @@ spread. Without a systemd user session, use `(ulimit -u $(( $(ps -u "$(id -u)" -
 busy desktop.
 
 It prints every command, its first output lines and `exit N` (the command's own exit code, also for the
-JSON steps; their `--json` modes exit 0 even on a BREAK finding, so 4e and 4g expect 0), then a summary, and exits 0 only when every step passed (1 when any step failed). Paste that
-output (with your worktree path written as `<worktree>`) into the evidence.
+JSON steps; `audio-doctor --audit --json` and `config-audit --json` exit 0 even on a BREAK finding, so
+4g and 4k expect 0), then a summary, and exits 0 only when every step passed (1 when any step failed).
+The step 5 JSON checks print only the command name and the key count, never values: `detect --json`
+holds hardware identifiers and `update --json` holds git details. Paste that output (with your worktree
+path written as `<worktree>`) into the evidence.
 
 ```bash
 # --- no-audio tier begin ---
 if [ -n "${VERIFY_NOAUDIO_RUNNING:-}" ]; then echo "no-audio block: already running (recursion guard), refusing" >&2; exit 2; fi
 export VERIFY_NOAUDIO_RUNNING=1
+# Real interpreters ahead of version-manager shims (mise refuses an untrusted config under the scratch
+# HOME). Resolved once in the real HOME, before the guard PATH below is built, as bin/verify-gate.sh does.
+for _b in python3 bash; do
+  _r=$( { mise which "$_b" 2>/dev/null || true; } | head -1); [ -x "${_r:-}" ] || _r=$(command -v "$_b")
+  case "$_r" in */shims/*) _r=/usr/bin/$_b ;; esac
+  [ -x "$_r" ] && PATH="$(dirname "$_r"):$PATH"
+done
+export PATH
 W=$(git rev-parse --show-toplevel) || exit 1
 S=$(mktemp -d /tmp/verify-noaudio.XXXXXX) || exit 1
 mkdir -p "$S/home" "$S/nousb" "$S/guard"; : >"$S/guard/called"
@@ -150,11 +170,26 @@ step "4p omarchy-audio-watch --no-such-flag" 2 "${GH[@]}" "$W/omarchy-audio-watc
 step "4q audit/footprint --help"       0   "${GH[@]}" "$W/audit/footprint" --help
 step "4r audit/footprint --no-such-flag" 2 "${GH[@]}" "$W/audit/footprint" --no-such-flag
 step "4s tests/test_cli_safety.py"     0   "${GH[@]}" python3 -I "$W/tests/test_cli_safety.py"
-# 5 RME module: detect must say absent (stub lsusb); then no RME specific command runs
-step "5a rme-adi2/detect (expect 1)"   1   "${GH[@]}" "$W/modules/rme-adi2/detect"
-echo; echo "== 5b RME specific commands: skipped (detect reports the device absent; module status and studio-keepalive are not run)"
-# 6 nothing that plays audio or reaches the device was called
-step "6 guard stubs unused"            0   sh -c '! [ -s "$1" ] || { cat "$1"; exit 1; }' _ "$S/guard/called"
+step "4t omarchy-studio --help"        0   "${GH[@]}" "$W/omarchy-studio" --help
+step "4u omarchy-studio --no-such-flag" 2  "${GH[@]}" "$W/omarchy-studio" --no-such-flag
+step "4v audit/pw-err-watch --help"    0   "${GH[@]}" "$W/audit/pw-err-watch" --help
+step "4w audit/pw-err-watch --no-such-flag" 2 "${GH[@]}" "$W/audit/pw-err-watch" --no-such-flag
+# 5 --json validity across the kit, read only modes, scratch HOME. Prints the command name and the
+# key count only, never values (detect and update hold hardware and git details). Exit 3: not a JSON
+# object naming the expected command; otherwise the command's own exit code
+JC='want=$1; shift; o=$("$@"); r=$?; echo "command exit $r"; printf "%s\n" "$o" | python3 -I -c "import json,sys; d=json.load(sys.stdin); assert isinstance(d, dict) and d.get(\"command\") == sys.argv[1], \"command is not \" + sys.argv[1]; print(\"JSON object, command\", d[\"command\"] + \",\", len(d), \"keys\")" "$want" || { echo "not the expected JSON"; exit 3; }; exit $r'
+step "5a omarchy-studio status --json" 0   "${GH[@]}" bash -c "$JC" _ status "$W/omarchy-studio" status --json
+step "5b omarchy-studio detect --json" 0   "${GH[@]}" bash -c "$JC" _ detect "$W/omarchy-studio" detect --json
+step "5c omarchy-studio update --json" 0   "${GH[@]}" bash -c "$JC" _ update "$W/omarchy-studio" update --json
+step "5d audit/footprint list --json"  0   "${GH[@]}" bash -c "$JC" _ footprint "$W/audit/footprint" list --json
+step "5e omarchy-audio-watch status --json" 0 "${GH[@]}" bash -c "$JC" _ omarchy-audio-watch "$W/omarchy-audio-watch" status --json
+step "5f omarchy-audio-audit status --json" 0 "${GH[@]}" bash -c "$JC" _ omarchy-audio-audit "$W/omarchy-audio-audit" status --json
+step "5g whatis --json 1 (one pid)"    0   "${GH[@]}" bash -c "$JC" _ whatis "$W/whatis" --json 1
+# 6 RME module: detect must say absent (stub lsusb); then no RME specific command runs
+step "6a rme-adi2/detect (expect 1)"   1   "${GH[@]}" "$W/modules/rme-adi2/detect"
+echo; echo "== 6b RME specific commands: skipped (detect reports the device absent; module status and studio-keepalive are not run)"
+# 7 nothing that plays audio or reaches the device was called
+step "7 guard stubs unused"            0   sh -c '! [ -s "$1" ] || { cat "$1"; exit 1; }' _ "$S/guard/called"
 echo; echo "== summary"; printf '  %s\n' "${RES[@]}"
 if printf '%s\n' "${RES[@]}" | grep -q '^FAIL'; then RC=1; echo "NO-AUDIO TIER RED"; else RC=0; echo "NO-AUDIO TIER GREEN"; fi
 rm -rf -- "$S"
