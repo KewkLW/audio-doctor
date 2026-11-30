@@ -12,6 +12,7 @@ Hardware detection reads /proc and /sys (plus lspci for GPU names when installed
 opens a stream, or talks to a device: no pw-*, pactl, adi2 or module status calls.
 """
 import json
+import math
 import os
 import re
 import subprocess as sp
@@ -34,7 +35,13 @@ Commands:
                    'sudo pacman -S --needed ...' (the only sudo this tool ever runs; not with --json)
                  --dry-run: with --install-deps, only print that command; installs nothing, runs nothing
   undo           run uninstall.sh: remove exactly what install.sh placed (your data is kept)
-  status         what is installed (manifest, commands, watch unit, modules) and the hardware
+  status [--graph] [--no-audio]
+                 what is installed (manifest, commands, watch unit, modules), the hardware and the
+                 graph object (quantum, rate, force_quantum, force_rate, allowed_rates, latency_ms,
+                 dsp_load). Plain status runs no PipeWire tool and every graph value is null.
+                 --graph: read it live with one passive 'pw-metadata -n settings 0' and one 'pw-top -b -n 2'
+                   (read only, plays nothing, about a second); a value PipeWire does not give stays null
+                 --no-audio: no PipeWire tool, all graph values null (wins over --graph)
   detect         first-run hardware report: audio interfaces, CPU P-core / E-core topology, GPU
   first-run [--no-audio]
                  hardware report plus baseline recommendations (governor, kernel preemption, IRQ
@@ -62,7 +69,7 @@ uses it only for the one pacman command of --install-deps without --dry-run.
 COMMANDS = {
     "install": {"--start", "--no-start", "--force", "--link", "--first-run", "--no-audio", "--install-deps", "--dry-run"},
     "undo": set(),
-    "status": set(),
+    "status": {"--graph", "--no-audio"},
     "detect": set(),
     "first-run": {"--no-audio"},
     "doctor": {"--audit"},
@@ -453,6 +460,93 @@ def pipewire_clock(no_audio, root="/", env=None):
     out["live"] = {k: live[k] for k in keep if k in live} or None
     out["source"] = "live settings metadata" if out["live"] else "config files (the live settings were not readable)"
     return out
+
+
+GRAPH_KEYS = ("quantum", "rate", "force_quantum", "force_rate", "allowed_rates", "latency_ms", "dsp_load")
+
+
+def _int_or_none(v):
+    try:
+        return int(str(v).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def parse_settings_metadata(txt):
+    """{key: value} from 'pw-metadata -n settings 0' output (update: id:0 key:'...' value:'...')."""
+    return {m.group(1): m.group(2) for m in re.finditer(r"key:'([^']+)' value:'([^']*)'", txt or "")}
+
+
+def graph_from(meta, driver=None):
+    """The read-only graph object from the settings metadata and the pw-top driver (pw-err-watch's parse_driver).
+
+    quantum and rate are the effective settings values: a non-zero clock.force-* wins over clock.*.
+    latency_ms = quantum / rate * 1000. dsp_load is the measured driver's B/Q. Anything unknown is None,
+    and every number is finite (strict JSON)."""
+    g = dict.fromkeys(GRAPH_KEYS)
+    meta = meta or {}
+    for key in ("quantum", "rate"):
+        plain, forced = _int_or_none(meta.get(f"clock.{key}")), _int_or_none(meta.get(f"clock.force-{key}"))
+        g[f"force_{key}"] = forced
+        g[key] = forced if forced else plain
+    if "clock.allowed-rates" in meta:
+        rates = [int(x) for x in re.findall(r"\d+", meta["clock.allowed-rates"])]
+        g["allowed_rates"] = rates or None
+    if g["quantum"] and g["rate"] and g["quantum"] > 0 and g["rate"] > 0:
+        g["latency_ms"] = round(g["quantum"] / g["rate"] * 1000, 2)
+    load = (driver or {}).get("dsp_load")
+    if isinstance(load, (int, float)) and math.isfinite(load):
+        g["dsp_load"] = load
+    return g
+
+
+def _pw_err_watch():
+    """audit/pw-err-watch of this checkout as a module (its pw-top parser), or None."""
+    from importlib.machinery import SourceFileLoader
+    import importlib.util
+    path = os.path.join(REPO, "audit", "pw-err-watch")
+    keep = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True   # status writes nothing: no __pycache__ next to the kit command
+    try:
+        loader = SourceFileLoader("pw_err_watch", path)
+        mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("pw_err_watch", loader))
+        loader.exec_module(mod)
+        return mod
+    except (OSError, SyntaxError, ImportError):
+        return None
+    finally:
+        sys.dont_write_bytecode = keep
+
+
+def graph_state(live):
+    """The graph object for status. live=False: no PipeWire tool runs and every value is None.
+    live=True: one passive 'pw-metadata -n settings 0' (no key, no value: sets nothing) and one
+    'pw-top -b -n 2' (read only, about a second). Either read failing leaves its values None."""
+    if not live:
+        return graph_from({})
+    rc, txt = run(["pw-metadata", "-n", "settings", "0"], timeout=5)
+    meta = parse_settings_metadata(txt) if rc == 0 else {}
+    driver = None
+    w = _pw_err_watch()
+    if w is not None:
+        driver = w.parse_driver(w.run_pw_top(timeout=5), rme=rme_present())
+    return graph_from(meta, driver)
+
+
+def print_graph(g, live):
+    if not live:
+        print("Graph: not read (status --graph reads it: passive pw-metadata and pw-top, plays nothing)")
+        return
+    if g["quantum"] is None and g["rate"] is None:
+        print("Graph: PipeWire settings not readable")
+        return
+    def v(x, unit=""):
+        return "n/a" if x is None else f"{x}{unit}"
+    print(f"Graph: quantum {v(g['quantum'])} @ {v(g['rate'], ' Hz')} ({v(g['latency_ms'], ' ms')}), "
+          f"force quantum {v(g['force_quantum'])}, force rate {v(g['force_rate'])}")
+    rates = ", ".join(str(r) for r in g["allowed_rates"]) if g["allowed_rates"] else "n/a"
+    load = "n/a (no measured driver)" if g["dsp_load"] is None else f"{g['dsp_load']:.2f}"
+    print(f"  allowed rates {rates}; DSP load {load}")
 
 
 def usb_power(card, root="/"):
@@ -947,12 +1041,16 @@ def cmd_undo(opts, js):
 def cmd_status(opts, js):
     st = installed_state()
     hw = detect_hardware()
+    live = "--graph" in opts and "--no-audio" not in opts
+    graph = graph_state(live)
     if js:
-        emit(js, {"command": "status", "version": VERSION, "install": st, "hardware": hw})
+        emit(js, {"command": "status", "version": VERSION, "install": st, "hardware": hw, "graph": graph})
     else:
         print_state(st)
         print()
         print_hardware(hw)
+        print()
+        print_graph(graph, live)
     return 0
 
 
