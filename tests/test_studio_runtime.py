@@ -440,6 +440,26 @@ class StudioRuntimeTests(unittest.TestCase):
         self.assertEqual(gone[0]["kind"], "yabridge")
         self.assertEqual(len(self.find(d, "yabridge-dirs", "WARN")), 1)
         self.assertTrue(any("does not exist" in f["message"] for f in self.find(d, "prefix-health", "WARN")))
+        # a gone prefix does not host plugins: still monolithic in ~/.wine
+        self.assertEqual(d["prefixes"]["plugin_hosting"], "monolithic")
+        self.assertEqual(d["prefixes"]["hosting_prefixes"], ["default"])
+        self.assertEqual(self.find(d, "prefix-layout")[0]["severity"], "INFO")
+
+    def test_yabridge_points_only_at_gone_prefix(self):
+        self.stubs("wine-11.22", "yabridgectl 5.2.0")
+        self.yab_config(["~/.wine/drive_c/Program Files/Common Files/VST3"], last_wine="wine-11.17")
+        d = self.run_json()
+        pr = d["prefixes"]
+        self.assertEqual(pr["layout"], "none")
+        self.assertEqual(pr["plugin_hosting"], "none")
+        self.assertEqual(pr["hosting_prefixes"], [])
+        self.assertEqual(pr["count"], 0)
+        self.assertTrue(any("default: prefix referenced by yabridge does not exist" in f["message"]
+                            for f in self.find(d, "prefix-health", "WARN")))
+        self.assertEqual(len(self.find(d, "yabridge-dirs", "WARN")), 1)
+        self.assertEqual(len(self.find(d, "yabridge-sync", "WARN")), 1)
+        self.assertEqual(len(self.find(d, "prefix-layout", "INFO")), 1)
+        self.assertEqual(d["verdict"], "WARN")
 
     def test_incomplete_and_win32_prefix(self):
         self.stubs()

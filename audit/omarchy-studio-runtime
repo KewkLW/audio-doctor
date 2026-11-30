@@ -444,12 +444,17 @@ def audit_prefixes(env, opts, yab_cfg, uid):
     extra += [d for d in (env.get(ENV_PREFIX_DIRS) or "").split(":") if d]
     found = discover_prefixes(env, extra, yab_dirs)
     # default first, then the rest in sorted path order -> stable labels
-    order = sorted(found, key=lambda k: (found[k]["kind"] != "default", k))
+    default_path = os.path.join(home, ".wine")
+
+    def is_default(k):
+        return found[k]["path"] == default_path
+
+    order = sorted(found, key=lambda k: (not is_default(k), k))
     prefixes, label_of = [], {}
     n = 0
     for rp in order:
         info = found[rp]
-        if info["kind"] == "default":
+        if is_default(rp):
             label = "default"
         else:
             n += 1
@@ -483,8 +488,9 @@ def audit_prefixes(env, opts, yab_cfg, uid):
             yab["plugin_dirs_by_prefix"][lab] = yab["plugin_dirs_by_prefix"].get(lab, 0) + 1
 
     existing = [p for p in prefixes if p["exists"]]
-    hosting = sorted(yab["plugin_dirs_by_prefix"])
-    if not hosting:  # no yabridge config: fall back to prefixes that hold plugins
+    live = {p["label"] for p in existing}
+    hosting = sorted(lab for lab in yab["plugin_dirs_by_prefix"] if lab in live)
+    if not hosting and not yab["plugin_dirs_by_prefix"]:  # no yabridge config: fall back to prefixes that hold plugins
         hosting = sorted(p["label"] for p in existing if sum(p["plugins"].values()) > 0)
     has_default = any(p["label"] == "default" for p in existing)
     if not existing:
@@ -504,11 +510,6 @@ def audit_prefixes(env, opts, yab_cfg, uid):
 
 def check_prefixes(prefixes, yab, layout, plugin_hosting, hosting, wine):
     out = []
-    if layout == "none":
-        if wine["status"] != "absent":
-            out.append(finding("INFO", "prefix-layout", "no Wine prefix found",
-                               "a prefix is created the first time a Windows installer runs"))
-        return out
     total = {"vst3": 0, "vst2": 0, "clap": 0}
     for p in prefixes:
         for k in total:
@@ -516,7 +517,11 @@ def check_prefixes(prefixes, yab, layout, plugin_hosting, hosting, wine):
     counts = f"{total['vst3']} VST3, {total['vst2']} VST2 dll, {total['clap']} CLAP"
     n = sum(1 for p in prefixes if p["exists"])
     msg = f"{n} prefix(es), layout {layout}, bridged plugins hosted {plugin_hosting} ({counts})"
-    if plugin_hosting == "monolithic":
+    if layout == "none":
+        if wine["status"] != "absent":
+            out.append(finding("INFO", "prefix-layout", "no Wine prefix found",
+                               "a prefix is created the first time a Windows installer runs"))
+    elif plugin_hosting == "monolithic":
         out.append(finding("INFO", "prefix-layout", msg,
                            "every bridged plugin lives in ~/.wine: one bad installer or Wine "
                            "update can break all of them at once; consider a separate prefix per "
