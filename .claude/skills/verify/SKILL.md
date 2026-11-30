@@ -57,7 +57,7 @@ Every kit command now supports `-h` / `--help` (exit 0 without touching audio or
 |--------------------------------|----------------------------------------|-------------------------------------------------|
 | `audio-doctor`                 | `--help`, `--no-such-flag` (exit 2), `--audit`, `--audit --json` | no arguments (meters live streams), `--tone`, `--fix` |
 | `config-audit`                 | `--help`, `--no-such-flag` (exit 2), no arguments, `--json` (read only) | `--fix` |
-| `whatis`                       | `--help`, `--json PID` (reads /proc for one pid) | (`--audio` / `--gui` read live processes: fine, not needed) |
+| `whatis`                       | `--help`, `--json PID` (read only, one pid) | (`--audio` / `--gui` read live processes: fine, not needed) |
 | `omarchy-audio-audit`          | `--help` (exit 0), an unknown flag (exit 2), `status --json` (scratch HOME) | any real run: it plays a silence stream and sweeps buffer sizes |
 | `omarchy-audio-watch`          | `--help`, no arguments (prints usage), unknown command (exit 2), `status --json` (scratch HOME) | `run` (long sampler) |
 | `audit/footprint`              | `--help`, no arguments (prints usage), unknown flag (exit 2), `list --json` (scratch HOME) | `NAME` (30 s snapshot) |

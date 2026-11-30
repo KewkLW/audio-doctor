@@ -14,9 +14,10 @@ if grep -nE 'SKILL\.md|\$F|\$0|BASH_SOURCE' "$F"; then echo "STOP: the block ref
 else systemd-run --user --scope -q -p TasksMax=2000 timeout 600 bash "$F" >run.txt 2>&1; echo "block exit $?"; fi
 ```
 
-Before the run the extracted file was read top to bottom (90 lines): it starts with the begin marker
-and the recursion guard and nothing in it reads `SKILL.md` or starts itself. The self-reference grep
-found nothing. It ran under the 2000 task cap and the 10 minute timeout and printed `block exit 0`;
+Before the runs the extract was checked with `head -3` (begin marker and recursion guard) and the
+self-reference grep (no hits), and the extracted file (90 lines) was read top to bottom after the runs:
+nothing in it reads `SKILL.md` or starts itself. A fresh extract from the committed `SKILL.md` is
+byte-identical to the file that ran. It ran under the 2000 task cap and the 10 minute timeout and printed `block exit 0`;
 a second run (same command) gave the same 36 PASS lines (summaries identical) and `block exit 0`.
 The output below is the second run. The cap was checked to hold: the same scope with `TasksMax=5`
 around a loop of 10 background `sleep` jobs gave `fork: retry: Resource temporarily unavailable`.
@@ -24,14 +25,15 @@ around a loop of 10 background `sleep` jobs gave `fork: retry: Resource temporar
 ## Why the interpreters are resolved first
 
 The same block without the interpreter resolution (the block on master before this change), run the
-same way on the same machine, was RED: 14 steps failed (3, 4d, 4e, 4h, 4i, 4l to 4s), each with
-`mise ERROR Config files in ~/.config/mise/config.toml are not trusted`. `python3` on PATH is a mise
+same way on the same machine, was RED: 13 steps failed (3, 4d, 4e, 4h, 4i, 4l to 4s). The 12 step 4
+failures each printed `mise ERROR Config files in ~/.config/mise/config.toml are not trusted`; step 3
+(`RESULT: FAIL`) runs the same Python kit commands under its own scratch HOME, and passes with the fix. `python3` on PATH is a mise
 shim, and mise refuses to start under the scratch HOME, so every Python kit command run with the
 scratch HOME failed before it began. With the resolution (`mise which python3`, else `command -v`, never
 a `*/shims/*` path, put ahead of PATH before the guard PATH is built, as `bin/verify-gate.sh` does) the
 same steps pass, and the guard and stub directories still come first (step 7 proves no stub was called).
 
-The machine has an RME ADI-2 on USB; the block's stub `lsusb` (exits 1) makes the module see it as
+The machine has an RME ADI-2 on USB (`modules/rme-adi2/detect` without the stub exits 0); the block's stub `lsusb` (exits 1) makes the module see it as
 absent, so this is also the run on a machine without the RME. The audio tier was not run: the AUDIO
 HOLD is in force and no device holder note exists. No device access, no `adi2` call (it is a logging
 stub; step 7 proves it was not called).
