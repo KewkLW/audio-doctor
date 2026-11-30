@@ -48,8 +48,9 @@ if [ "${1:-}" = "--inner-root" ]; then
   tail -3 /tmp/pacman.log
   useradd -m -s /bin/bash "$TUSER" || { echo "FAIL useradd"; exit 1; }
   mkdir -p /work && chown "$TUSER:" /work
-  exec runuser -u "$TUSER" -- env -i HOME="/home/$TUSER" USER="$TUSER" LOGNAME="$TUSER" LANG=C.UTF-8 \
-    PATH="/home/$TUSER/.local/bin:/usr/local/bin:/usr/bin" bash /t/docker-clean-install.sh --inner-user
+  TH=$(getent passwd "$TUSER" | cut -d: -f6)
+  exec runuser -u "$TUSER" -- env -i HOME="$TH" USER="$TUSER" LOGNAME="$TUSER" LANG=C.UTF-8 \
+    PATH="$TH/.local/bin:/usr/local/bin:/usr/bin" bash /t/docker-clean-install.sh --inner-user
 fi
 
 # ------------------------------------------------------------------ inside the container, as the test user
